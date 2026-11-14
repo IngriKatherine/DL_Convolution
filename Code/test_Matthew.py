@@ -5,8 +5,8 @@
 #   python3 test_Matthew.py --path /home/ubuntu/Exam2 --split test
 #
 # Loads every model_Matthew.pt / model_Matthew1.pt, model_Matthew2.pt ... found in the local
-# directory, averages their predictions (ensemble) and writes results_Matthew.xlsx and
-# summary_Matthew.txt. Architecture, input size and thresholds are read from the .pt files.
+# directory, averages their predictions (ensemble) and writes results_Matthew.xlsx and one
+# summary file per model (summary_Matthew1.txt ...). Architecture, input size and thresholds are read from the .pt files.
 import random
 import re
 from sklearn.preprocessing import LabelEncoder
@@ -61,6 +61,7 @@ NUM_WORKERS = min(8, os.cpu_count() or 1)  # g5.xlarge has 4 vCPUs -> 4 loader p
 ARCHS = ['cnn', 'resnet18', 'resnet50', 'efficientnet_v2_s', 'convnext_tiny', 'convnext_small', 'densenet121']
 
 CACHE_HW = (384, 576)   # (height, width) every image is reduced to once; originals are 2672x4000 (3:2)
+CACHE_JPEG_QUALITY = 97
 MEAN = [0.485, 0.456, 0.406]
 STD = [0.229, 0.224, 0.225]
 TTA = True              # test-time augmentation: average the 4 flips
@@ -77,6 +78,9 @@ def load_image(file):
     if img.shape[0] > img.shape[1]:                         # portrait -> landscape
         img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
     img = cv2.resize(img, (CACHE_HW[1], CACHE_HW[0]), interpolation=cv2.INTER_AREA)
+    # The training cache stores this image as a quality-97 jpg. Do the same encode/decode here so
+    # that the test script feeds the models exactly the pixels they were trained and tuned on.
+    img = cv2.imdecode(cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])[1], cv2.IMREAD_COLOR)
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
@@ -189,6 +193,11 @@ def model_file(number):
     return 'model_{}{}.pt'.format(NICKNAME, '' if number == 0 else number)
 
 
+def summary_file(number):
+    # one summary per model file: model_Matthew3.pt -> summary_Matthew3.txt
+    return 'summary_{}{}.txt'.format(NICKNAME, '' if number == 0 else number)
+
+
 def list_model_numbers():
     found = []
     for f in os.listdir('.'):
@@ -206,8 +215,10 @@ def load_model(number, outputs):
     return model.to(device).eval()
 
 
-def predict_probs(model_list, loader, tta=TTA, desc='Predict'):
-    '''Mean sigmoid probability over all models (and the 4 flips if tta).'''
+def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
+    '''Mean sigmoid probability over all models (and the 4 flips if tta).
+    amp=False: full float32 precision, so the submitted labels are reproducible on any machine.'''
+    amp = amp and USE_AMP
     for m in model_list:
         m.eval()
     out = []
@@ -220,7 +231,7 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict'):
             p = 0
             for m in model_list:
                 for v in views:
-                    with torch.autocast(device_type='cuda' if USE_AMP else 'cpu', enabled=USE_AMP):
+                    with torch.autocast(device_type='cuda' if amp else 'cpu', enabled=amp):
                         logits = m(v)
                     # BUG FIX 2 (sample code thresholded raw logits): sigmoid -> probabilities
                     p = p + torch.sigmoid(logits.float())
@@ -382,7 +393,7 @@ def model_definition(pretrained=False):
     for i, n in enumerate(numbers):
         model = load_model(n, OUTPUTS_a)
 
-        with open('summary_{}.txt'.format(NICKNAME), "w" if i == 0 else "a") as f:
+        with open(summary_file(n), "w") as f:
             print(model, file=f)
 
         model_list.append(model)

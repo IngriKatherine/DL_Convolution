@@ -10,6 +10,8 @@
 #   python3 train_Matthew.py --finalize_only                  # re-tune thresholds / rewrite results
 import random
 import re
+import sys
+import subprocess
 import copy
 import time
 import argparse
@@ -64,6 +66,7 @@ NUM_WORKERS = min(8, os.cpu_count() or 1)  # g5.xlarge has 4 vCPUs -> 4 loader p
 ARCHS = ['cnn', 'resnet18', 'resnet50', 'efficientnet_v2_s', 'convnext_tiny', 'convnext_small', 'densenet121']
 
 CACHE_HW = (384, 576)   # (height, width) every image is reduced to once; originals are 2672x4000 (3:2)
+CACHE_JPEG_QUALITY = 97
 MEAN = [0.485, 0.456, 0.406]
 STD = [0.229, 0.224, 0.225]
 TTA = True              # test-time augmentation: average the 4 flips
@@ -80,6 +83,9 @@ def load_image(file):
     if img.shape[0] > img.shape[1]:                         # portrait -> landscape
         img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
     img = cv2.resize(img, (CACHE_HW[1], CACHE_HW[0]), interpolation=cv2.INTER_AREA)
+    # The training cache stores this image as a quality-97 jpg. Do the same encode/decode here so
+    # that the test script feeds the models exactly the pixels they were trained and tuned on.
+    img = cv2.imdecode(cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])[1], cv2.IMREAD_COLOR)
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
@@ -192,6 +198,11 @@ def model_file(number):
     return 'model_{}{}.pt'.format(NICKNAME, '' if number == 0 else number)
 
 
+def summary_file(number):
+    # one summary per model file: model_Matthew3.pt -> summary_Matthew3.txt
+    return 'summary_{}{}.txt'.format(NICKNAME, '' if number == 0 else number)
+
+
 def list_model_numbers():
     found = []
     for f in os.listdir('.'):
@@ -209,8 +220,10 @@ def load_model(number, outputs):
     return model.to(device).eval()
 
 
-def predict_probs(model_list, loader, tta=TTA, desc='Predict'):
-    '''Mean sigmoid probability over all models (and the 4 flips if tta).'''
+def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
+    '''Mean sigmoid probability over all models (and the 4 flips if tta).
+    amp=False: full float32 precision, so the submitted labels are reproducible on any machine.'''
+    amp = amp and USE_AMP
     for m in model_list:
         m.eval()
     out = []
@@ -223,7 +236,7 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict'):
             p = 0
             for m in model_list:
                 for v in views:
-                    with torch.autocast(device_type='cuda' if USE_AMP else 'cpu', enabled=USE_AMP):
+                    with torch.autocast(device_type='cuda' if amp else 'cpu', enabled=amp):
                         logits = m(v)
                     # BUG FIX 2 (sample code thresholded raw logits): sigmoid -> probabilities
                     p = p + torch.sigmoid(logits.float())
@@ -348,7 +361,7 @@ class CacheBuilder(data.Dataset):
         dst = CACHE_DIR + self.ids[index]
         img = cv2.cvtColor(load_image(DATA_DIR + self.ids[index]), cv2.COLOR_RGB2BGR)
         tmp = dst[:-4] + '.tmp{}.jpg'.format(os.getpid())
-        cv2.imwrite(tmp, img, [cv2.IMWRITE_JPEG_QUALITY, 97])
+        cv2.imwrite(tmp, img, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])   # same codec as load_image: a no-op re-save
         os.replace(tmp, dst)            # atomic: an interrupted run never leaves half a file
         return 0
 
@@ -420,9 +433,9 @@ def read_data(ids, targets, type_data, batch_size, train_hw=None):
     return data.DataLoader(dset, **params)
 
 
-def save_model(model, mode="w"):
+def save_model(model, number):
     # Open the file
-    with open('summary_{}.txt'.format(NICKNAME), mode) as f:
+    with open(summary_file(number), "w") as f:
         print(model, file=f)
 
 
@@ -533,7 +546,7 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
                 pbar.set_postfix_str("Train Loss: {:.5f}".format(train_loss / steps_train))
 
         ## Validation on the held-out fold, with the averaged (EMA) weights
-        val_probs = predict_probs([ema], val_ds, tta=False, desc="Valid {}".format(epoch))
+        val_probs = predict_probs([ema], val_ds, tta=False, desc="Valid {}".format(epoch), amp=True)
         real_labels = Y[va_idx]
         eps = 1e-7
         val_loss = float(-(real_labels * np.log(val_probs + eps)
@@ -559,7 +572,8 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
 def finalize(args):
     '''Uses EVERY model_Matthew*.pt in this folder: tunes the per-class thresholds on the
     out-of-fold predictions, stores them inside each .pt, then predicts the test split with
-    the ensemble and writes results_Matthew.xlsx and summary_Matthew.txt.'''
+    the ensemble, writes results_Matthew.xlsx and one summary file per model, and finally runs
+    test_Matthew.py to confirm that it reproduces the same results.'''
     numbers = list_model_numbers()
     if len(numbers) == 0:
         print('No model files found.')
@@ -578,7 +592,8 @@ def finalize(args):
         psum[z['idx']] += z['probs']
         pcnt[z['idx']] += 1
     have = pcnt > 0
-    thresholds = np.full(OUTPUTS_a, 0.5, dtype=np.float32)
+    # no out-of-fold files at all: keep the thresholds already stored in the first model
+    thresholds = torch.load(model_file(numbers[0]), map_location='cpu')['thresholds'].numpy().astype(np.float32)
     if have.sum() > 0:
         oof, y = psum[have] / pcnt[have, None], Y_train[have]
         thresholds, _ = tune_thresholds(y, oof, args.threshold_metric)
@@ -590,13 +605,18 @@ def finalize(args):
         print('  tuned thresholds : ' + '  '.join('{} {:.5f}'.format(k, v) for k, v in mtu.items()))
     print('Thresholds per class:', '  '.join('{} {:.2f}'.format(c, t) for c, t in zip(class_names, thresholds)))
 
+    # one summary per model file; remove summaries left over from earlier runs
+    for f in os.listdir('.'):
+        if re.match(r'^summary_{}\d*\.txt$'.format(re.escape(NICKNAME)), f):
+            os.remove(f)
+
     model_list = []
     for i, n in enumerate(numbers):
         state = torch.load(model_file(n), map_location='cpu')
         state['thresholds'] = torch.tensor(thresholds)
         torch.save(state, model_file(n))
         model = load_model(n, OUTPUTS_a)
-        save_model(model, "w" if i == 0 else "a")
+        save_model(model, n)
         model_list.append(model)
 
     # ---- test split
@@ -623,7 +643,26 @@ def finalize(args):
     xdf_dset_results['results'] = xfinal_pred_labels
 
     xdf_dset_results.to_excel('results_{}.xlsx'.format(NICKNAME), index = False)
-    print('Saved results_{0}.xlsx and summary_{0}.txt'.format(NICKNAME))
+    del model_list, test_ds
+    if device != 'cpu':
+        torch.cuda.empty_cache()
+
+    # ---- Check: the test script, run the way the grader runs it, must reproduce this file exactly
+    test_script = 'test_{}.py'.format(NICKNAME)
+    if os.path.exists(test_script):
+        ret = subprocess.run([sys.executable, test_script, '--path', PATH, '--split', 'test'])
+        xdf_check = pd.read_excel('results_{}.xlsx'.format(NICKNAME), dtype=str)
+        same = ret.returncode == 0 and list(xdf_check['id']) == list(xdf_dset_results['id']) \
+            and list(xdf_check['results']) == xfinal_pred_labels
+        if same:
+            print('CHECK PASSED: {} reproduces results_{}.xlsx ({} test rows)'.format(test_script, NICKNAME, len(xdf_check)))
+        else:
+            print('*** CHECK FAILED: {} does not reproduce the results of this script. Do not submit. ***'.format(test_script))
+    else:
+        print('WARNING: {} is not in this folder, so the results could not be double-checked'.format(test_script))
+
+    print('Files to upload: ' + ', '.join([test_script] + [model_file(n) for n in numbers]
+                                         + [summary_file(n) for n in numbers] + ['results_{}.xlsx'.format(NICKNAME)]))
 
 
 def process_target(target_type):
