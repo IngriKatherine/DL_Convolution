@@ -6,9 +6,11 @@
 #
 # Loads every model_Matthew.pt / model_Matthew1.pt, model_Matthew2.pt ... found in the local
 # directory, averages their predictions (ensemble) and writes results_Matthew.xlsx and one
-# summary file per model (summary_Matthew1.txt ...). Architecture, input size and thresholds are read from the .pt files.
+# summary file per model (summary_Matthew1.txt ...). Architecture, input size, ensemble weight
+# and thresholds are read from the .pt files; no pretrained weights are downloaded.
 import random
 import re
+import time
 from sklearn.preprocessing import LabelEncoder
 from sklearn.preprocessing import MultiLabelBinarizer
 import cv2
@@ -58,9 +60,11 @@ USE_AMP = device != 'cpu'                 # mixed precision on the GPU
 NUM_WORKERS = min(8, os.cpu_count() or 1)  # g5.xlarge has 4 vCPUs -> 4 loader processes
 
 # Architectures are stored in the .pt file as an index into this list: only ever APPEND to it.
-ARCHS = ['cnn', 'resnet18', 'resnet50', 'efficientnet_v2_s', 'convnext_tiny', 'convnext_small', 'densenet121']
+ARCHS = ['cnn', 'resnet18', 'resnet50', 'efficientnet_v2_s', 'convnext_tiny', 'convnext_small', 'densenet121',
+         'convnext_base', 'efficientnet_v2_m']
+DROP_PATH = {'convnext_tiny': 0.1, 'convnext_small': 0.2, 'convnext_base': 0.3}   # stochastic depth
 
-CACHE_HW = (384, 576)   # (height, width) every image is reduced to once; originals are 2672x4000 (3:2)
+OLD_CACHE_HW = (384, 576)   # models saved before the cache size was stored inside the .pt file
 CACHE_JPEG_QUALITY = 97
 MEAN = [0.485, 0.456, 0.406]
 STD = [0.229, 0.224, 0.225]
@@ -68,20 +72,30 @@ TTA = True              # test-time augmentation: average the 4 flips
 FIX_EMPTY = True        # every image has at least one class: repair all-zero rows when that is the better bet
 
 
-def load_image(file):
-    '''Original jpg -> RGB uint8 array of size CACHE_HW. Used for the cache and by the test script.'''
-    img = cv2.imread(file, cv2.IMREAD_REDUCED_COLOR_2)      # decode at half size: about 2x faster
-    if img is None or min(img.shape[:2]) < CACHE_HW[0]:
-        img = cv2.imread(file, cv2.IMREAD_COLOR)
-    if img is None:
-        raise FileNotFoundError(file)
-    if img.shape[0] > img.shape[1]:                         # portrait -> landscape
-        img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
-    img = cv2.resize(img, (CACHE_HW[1], CACHE_HW[0]), interpolation=cv2.INTER_AREA)
-    # The training cache stores this image as a quality-97 jpg. Do the same encode/decode here so
-    # that the test script feeds the models exactly the pixels they were trained and tuned on.
-    img = cv2.imdecode(cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])[1], cv2.IMREAD_COLOR)
-    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+def load_images(file, hws, jpeg=True):
+    '''Original jpg -> one RGB uint8 array per requested (height, width).
+    Used to build the training cache and by the test script, so both see identical pixels.'''
+    reduced = cv2.imread(file, cv2.IMREAD_REDUCED_COLOR_2)      # decode at half size: about 2x faster
+    full = None
+    out = []
+    for hw in hws:
+        img = reduced
+        if img is None or min(img.shape[:2]) < hw[0]:
+            if full is None:
+                full = cv2.imread(file, cv2.IMREAD_COLOR)
+            img = full
+        if img is None:
+            raise FileNotFoundError(file)
+        if img.shape[0] > img.shape[1]:                         # portrait -> landscape
+            img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+        img = cv2.resize(img, (hw[1], hw[0]), interpolation=cv2.INTER_AREA)
+        # The training cache stores this image as a quality-97 jpg. Do the same encode/decode here so
+        # that the test script feeds the models exactly the pixels they were trained and tuned on.
+        # (jpeg=False is used only when writing the cache file itself, which does the single encode.)
+        if jpeg:
+            img = cv2.imdecode(cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])[1], cv2.IMREAD_COLOR)
+        out.append(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    return out
 
 
 #---- Define the model ---- #
@@ -153,10 +167,12 @@ def build_backbone(arch, outputs, pretrained):
     if arch == 'cnn':
         return CNN(outputs)
     fn = getattr(models, arch)
+    kwargs = {'stochastic_depth_prob': DROP_PATH[arch]} if arch in DROP_PATH else {}
     try:                                     # torchvision >= 0.13
-        net = fn(weights='DEFAULT' if pretrained else None)
+        net = fn(weights='DEFAULT' if pretrained else None, **kwargs)
     except TypeError:                        # older torchvision
-        net = fn(pretrained=pretrained)
+        net = fn(pretrained=pretrained, **kwargs)
+    # replace the 1000-class ImageNet head with a new 6-output layer
     if arch.startswith('resnet'):
         net.fc = nn.Linear(net.fc.in_features, outputs)
     elif arch == 'densenet121':
@@ -168,16 +184,18 @@ def build_backbone(arch, outputs, pretrained):
 
 class Net(nn.Module):
     '''Backbone + everything the test script needs, stored as buffers inside the state_dict:
-    architecture id, input size, normalisation and the tuned per-class thresholds.
-    Input: uint8 RGB batch (N, 3, H, W) with values 0..255.'''
-    def __init__(self, arch, outputs, img_hw, pretrained=False):
+    architecture id, input size, cache size, normalisation, ensemble weight and the tuned
+    per-class thresholds.  Input: uint8 RGB batch (N, 3, H, W) with values 0..255.'''
+    def __init__(self, arch, outputs, img_hw, cache_hw=OLD_CACHE_HW, pretrained=False):
         super(Net, self).__init__()
         self.net = build_backbone(arch, outputs, pretrained)
         self.register_buffer('arch_id', torch.tensor(ARCHS.index(arch)))
         self.register_buffer('img_hw', torch.tensor([int(img_hw[0]), int(img_hw[1])]))
+        self.register_buffer('cache_hw', torch.tensor([int(cache_hw[0]), int(cache_hw[1])]))
         self.register_buffer('mean', 255 * torch.tensor(MEAN).view(1, 3, 1, 1))
         self.register_buffer('std', 255 * torch.tensor(STD).view(1, 3, 1, 1))
         self.register_buffer('thresholds', torch.full((outputs,), 0.5))
+        self.register_buffer('ens_weight', torch.tensor(1.0))
 
     def forward(self, x):
         x = x.float()
@@ -207,35 +225,57 @@ def list_model_numbers():
     return sorted(found)
 
 
-def load_model(number, outputs):
+def load_state(number):
     state = torch.load(model_file(number), map_location='cpu')
+    # weights may be stored in half precision (smaller files): compute in float32
+    state = {k: (v.float() if v.is_floating_point() else v) for k, v in state.items()}
+    state.setdefault('cache_hw', torch.tensor(list(OLD_CACHE_HW)))
+    state.setdefault('ens_weight', torch.tensor(1.0))
+    return state
+
+
+def load_model(number, outputs):
+    state = load_state(number)
     arch = ARCHS[int(state['arch_id'])]
-    model = Net(arch, outputs, [int(v) for v in state['img_hw']], pretrained=False)
+    model = Net(arch, outputs, [int(v) for v in state['img_hw']], [int(v) for v in state['cache_hw']])
     model.load_state_dict(state)
     return model.to(device).eval()
 
 
+def cache_hw_of(model):
+    return (int(model.cache_hw[0]), int(model.cache_hw[1]))
+
+
 def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
-    '''Mean sigmoid probability over all models (and the 4 flips if tta).
+    '''Weighted mean sigmoid probability over all models (and the 4 flips if tta).
+    The loader yields one image tensor per cache size in loader.dataset.hws.
     amp=False: full float32 precision, so the submitted labels are reproducible on any machine.'''
     amp = amp and USE_AMP
     for m in model_list:
         m.eval()
+    weights = [float(m.ens_weight) for m in model_list]
+    if sum(weights) <= 0:
+        weights = [1.0] * len(model_list)
+    source = [loader.dataset.hws.index(cache_hw_of(m)) for m in model_list]
     out = []
     with torch.no_grad():
-        for xdata, _ in tqdm(loader, desc=desc):
-            xdata = xdata.to(device, non_blocking=True)
-            views = [xdata]
-            if tta:
-                views += [xdata.flip(-1), xdata.flip(-2), xdata.flip(-1).flip(-2)]
+        for xs, _ in tqdm(loader, desc=desc):
+            xs = [x.to(device, non_blocking=True) for x in xs]
             p = 0
-            for m in model_list:
+            for m, w, s in zip(model_list, weights, source):
+                if w == 0:
+                    continue
+                views = [xs[s]]
+                if tta:
+                    views += [xs[s].flip(-1), xs[s].flip(-2), xs[s].flip(-1).flip(-2)]
+                pm = 0
                 for v in views:
                     with torch.autocast(device_type='cuda' if amp else 'cpu', enabled=amp):
                         logits = m(v)
                     # BUG FIX 2 (sample code thresholded raw logits): sigmoid -> probabilities
-                    p = p + torch.sigmoid(logits.float())
-            out.append((p / (len(model_list) * len(views))).cpu().numpy())
+                    pm = pm + torch.sigmoid(logits.float())
+                p = p + (w / len(views)) * pm
+            out.append((p / sum(weights)).cpu().numpy())
     return np.vstack(out)
 
 
@@ -337,12 +377,14 @@ def metrics_func(metrics, aggregates, y_true, y_pred):
 class Dataset(data.Dataset):
     '''
     From : https://stanford.edu/~shervine/blog/pytorch-how-to-generate-data-parallel
+    Returns ([image for each cache size in hws], target).
     '''
-    def __init__(self, list_IDs, targets, type_data):
+    def __init__(self, list_IDs, targets, type_data, hws):
         #Initialization'
         self.type_data = type_data
         self.list_IDs = list(list_IDs)          # image file names
         self.targets = np.asarray(targets, dtype=np.float32)
+        self.hws = [tuple(hw) for hw in hws]
 
     def __len__(self):
         #Denotes the total number of samples'
@@ -352,17 +394,17 @@ class Dataset(data.Dataset):
         #Generates one sample of data'
         y = torch.from_numpy(self.targets[index])
 
-        # Same reduction as the training cache: original jpg -> RGB uint8 of size CACHE_HW
-        img = load_image(DATA_DIR + self.list_IDs[index])
+        # Same reduction as the training cache: original jpg -> RGB uint8, one per size needed
+        imgs = load_images(DATA_DIR + self.list_IDs[index], self.hws)
 
         # BUG FIX 1 (sample code used torch.reshape, which scrambles the picture):
         # cv2 gives (height, width, channel); permute moves the channel axis to the front.
-        X = torch.from_numpy(img).permute(2, 0, 1)
+        xs = [torch.from_numpy(img).permute(2, 0, 1).contiguous() for img in imgs]
 
-        return X.contiguous(), y            # uint8; Net.forward normalises on the GPU
+        return xs, y                        # uint8; Net.forward normalises on the GPU
 
 
-def read_data(target_type, num_workers=NUM_WORKERS):
+def read_data(target_type, hws, num_workers=NUM_WORKERS):
     ## Only the test set
     ## xdf_dset_test ( data set )
 
@@ -375,7 +417,7 @@ def read_data(target_type, num_workers=NUM_WORKERS):
               'num_workers': num_workers,
               'pin_memory': device != 'cpu'}
 
-    test_set = Dataset(xdf_dset_test['id'].values, targets, 'test')
+    test_set = Dataset(xdf_dset_test['id'].values, targets, 'test', hws)
     test_generator = data.DataLoader(test_set, **params)
 
     return test_generator
@@ -390,7 +432,7 @@ def model_definition(pretrained=False):
         raise FileNotFoundError('No model_{}*.pt file in {}'.format(NICKNAME, os.getcwd()))
 
     model_list = []
-    for i, n in enumerate(numbers):
+    for n in numbers:
         model = load_model(n, OUTPUTS_a)
 
         with open(summary_file(n), "w") as f:
@@ -398,18 +440,27 @@ def model_definition(pretrained=False):
 
         model_list.append(model)
 
+    # members whose tuned ensemble weight is 0 do not take part in the prediction
+    used = [m for m in model_list if float(m.ens_weight) > 0]
+    model_list = used if len(used) > 0 else model_list
+
     criterion = nn.BCELoss()        # applied to the averaged probabilities
 
     return model_list, criterion
 
-def test_model(test_ds, list_of_metrics, list_of_agg , pretrained = False):
+def test_model(list_of_metrics, list_of_agg , pretrained = False):
     # Create the test instructions to
     # Load the model
     # Create the loop to validate the data
     # You can use a dataloader
 
+    t0 = time.time()
     model_list, criterion  = model_definition(pretrained)
-    print('Device: {} | models: {}'.format(device, [model_file(n) for n in list_model_numbers()]))
+    print('Device: {} | models: {} ({} used)'.format(device, [model_file(n) for n in list_model_numbers()], len(model_list)))
+
+    ## read_data creates the dataloader: one image tensor per cache size the models were trained on
+    hws = sorted(set(cache_hw_of(m) for m in model_list))
+    test_ds = read_data(target_type = 2, hws = hws)
 
     #  Create the evalution
     try:
@@ -419,7 +470,8 @@ def test_model(test_ds, list_of_metrics, list_of_agg , pretrained = False):
             raise
         # e.g. not enough shared memory for loader processes: read the images in the main process
         print('Data loader failed ({}), retrying without worker processes'.format(type(e).__name__))
-        probs = predict_probs(model_list, read_data(target_type = 2, num_workers = 0), desc='Testing')
+        test_ds = read_data(target_type = 2, hws = hws, num_workers = 0)
+        probs = predict_probs(model_list, test_ds, desc='Testing')
 
     # Per-class thresholds tuned during training and stored inside the .pt files
     thresholds = np.mean([m.thresholds.cpu().numpy() for m in model_list], axis=0)
@@ -444,7 +496,7 @@ def test_model(test_ds, list_of_metrics, list_of_agg , pretrained = False):
         xstrres = "Split {}: BCE {:.5f}".format(SPLIT, test_loss)
         for met, dat in test_metrics.items():
             xstrres = xstrres + ' Test '+met+ ' {:.5f}'.format(dat)
-        print(xstrres)
+        print(xstrres + ' ({} rows, {:.0f}s)'.format(len(pred_labels), time.time() - t0))
     except Exception as e:
         print('Metrics not available:', e)
 
@@ -502,13 +554,9 @@ if __name__ == '__main__':
     ## Balancing classes , all groups have the same number of observations
     xdf_dset_test= xdf_data[xdf_data["split"] == SPLIT].copy()
 
-    ## read_data creates the dataloaders, take target_type = 2
-
-    test_ds = read_data(target_type = 2)
-
     OUTPUTS_a = len(class_names)
 
     list_of_metrics = ['f1_macro', 'hlm', 'acc']
     list_of_agg = []
 
-    test_model(test_ds, list_of_metrics, list_of_agg, pretrained=False)
+    test_model(list_of_metrics, list_of_agg, pretrained=False)
