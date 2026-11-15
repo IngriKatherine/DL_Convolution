@@ -1,0 +1,2 @@
+Device: cuda:0 | models: ['model_Matthew1.pt', 'model_Matthew2.pt', 'model_Matthew3.pt', 'model_Matthew4.pt', 'model_Matthew5.pt'] (5 used)
+Split test: BCE 0.06562 Test f1_macro 0.91689 Test hlm 0.02733 Test acc 0.89760 (2793 rows, 460s)
