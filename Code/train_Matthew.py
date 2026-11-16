@@ -9,11 +9,21 @@
 #   python3 train_Matthew.py --arch efficientnet_v2_s --first 6   # add 5 more models to the ensemble
 #   python3 train_Matthew.py --arch cnn                       # own CNN trained from scratch
 #   python3 train_Matthew.py --finalize_only                  # re-tune weights/thresholds, rewrite results
+#
+# Day 4 recipe (adds 5 models, numbers 6-10, to the models 1-5 already in this folder):
+#   python3 train_Matthew.py --arch convnext_tiny --hw 640,960 --first 6 --epochs 10 --soft_labels 0.3 --cutmix 0.5
+#     --hw 640,960      larger input (a 640x960 image cache is built once)
+#     --soft_labels 0.3 self-distillation: target = 0.7 * label + 0.3 * out-of-fold prediction of the
+#                       earlier models (oof_Matthew*.npz). Idea: 1st place solution of the Kaggle
+#                       Plant Pathology 2020 competition (soft labels against label noise).
+#     --cutmix 0.5      CutMix on half of the batches (Yun et al. 2019, arXiv:1905.04899), switched off
+#                       for the last --cutmix_off epochs so training ends on clean images.
 import random
 import math
 import re
 import sys
 import gc
+import shutil
 import subprocess
 import copy
 import time
@@ -81,7 +91,7 @@ OLD_CACHE_HW = (384, 576)   # models saved before the cache size was stored insi
 CACHE_JPEG_QUALITY = 97
 MEAN = [0.485, 0.456, 0.406]
 STD = [0.229, 0.224, 0.225]
-TTA = True              # test-time augmentation: average the 4 flips
+TTA = True              # test-time augmentation: average flipped views (how many: stored in the .pt files)
 FIX_EMPTY = True        # every image has at least one class: repair all-zero rows when that is the better bet
 
 
@@ -209,6 +219,7 @@ class Net(nn.Module):
         self.register_buffer('std', 255 * torch.tensor(STD).view(1, 3, 1, 1))
         self.register_buffer('thresholds', torch.full((outputs,), 0.5))
         self.register_buffer('ens_weight', torch.tensor(1.0))
+        self.register_buffer('tta_views', torch.tensor(4))    # flipped views averaged at test time: 1, 2 or 4
 
     def forward(self, x):
         x = x.float()
@@ -244,6 +255,7 @@ def load_state(number):
     state = {k: (v.float() if v.is_floating_point() else v) for k, v in state.items()}
     state.setdefault('cache_hw', torch.tensor(list(OLD_CACHE_HW)))
     state.setdefault('ens_weight', torch.tensor(1.0))
+    state.setdefault('tta_views', torch.tensor(4))          # models saved before this was stored: 4 flips
     return state
 
 
@@ -260,10 +272,13 @@ def cache_hw_of(model):
 
 
 def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
-    '''Weighted mean sigmoid probability over all models (and the 4 flips if tta).
+    '''Weighted mean sigmoid probability over all models (and the flipped views if tta).
     The loader yields one image tensor per cache size in loader.dataset.hws.
-    amp=False: full float32 precision, so the submitted labels are reproducible on any machine.'''
+    amp=False: full float32 precision, so the submitted labels are reproducible on any machine.
+    The number of flipped views (4, 2 or 1) is stored in the .pt files by the training script:
+    a large ensemble uses fewer views per model so that the test script still finishes quickly.'''
     amp = amp and USE_AMP
+    n_views = min(int(m.tta_views) for m in model_list) if tta else 1
     for m in model_list:
         m.eval()
     weights = [float(m.ens_weight) for m in model_list]
@@ -279,8 +294,10 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
                 if w == 0:
                     continue
                 views = [xs[s]]
-                if tta:
-                    views += [xs[s].flip(-1), xs[s].flip(-2), xs[s].flip(-1).flip(-2)]
+                if n_views >= 2:
+                    views.append(xs[s].flip(-1))
+                if n_views >= 4:
+                    views += [xs[s].flip(-2), xs[s].flip(-1).flip(-2)]
                 pm = 0
                 for v in views:
                     with torch.autocast(device_type='cuda' if amp else 'cpu', enabled=amp):
@@ -385,6 +402,9 @@ def metrics_func(metrics, aggregates, y_true, y_pred):
 # ================================== END OF SHARED BLOCK ==================================
 
 
+BYTES_PER_PIXEL = 0.5     # measured size of a quality-97 cache jpg (with margin): used for the disk-space check
+
+
 def cache_dir(hw):
     return PATH + sep + 'Data_cache_{}x{}'.format(*hw) + sep
 
@@ -412,7 +432,9 @@ class CacheBuilder(data.Dataset):
         dst = cache_dir(self.hw) + self.ids[index]
         img = cv2.cvtColor(load_images(DATA_DIR + self.ids[index], [self.hw], jpeg=False)[0], cv2.COLOR_RGB2BGR)
         tmp = dst[:-4] + '.tmp{}.jpg'.format(os.getpid())
-        cv2.imwrite(tmp, img, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])   # the one and only jpg encode
+        ok = cv2.imwrite(tmp, img, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])   # the one and only jpg encode
+        if not ok or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            raise IOError('Could not write {} (disk full?)'.format(tmp))
         os.replace(tmp, dst)            # atomic: an interrupted run never leaves half a file
         return 0
 
@@ -422,7 +444,13 @@ def build_cache(ids, hw):
     missing = [i for i in ids if not os.path.exists(cache_dir(hw) + i)]
     if len(missing) == 0:
         return
-    print('Caching {} resized images in {} (one-off)'.format(len(missing), cache_dir(hw)))
+    need = len(missing) * hw[0] * hw[1] * BYTES_PER_PIXEL
+    free = shutil.disk_usage(cache_dir(hw)).free
+    if free < need:
+        sys.exit('STOP: the {}x{} image cache needs about {:.1f} GB but only {:.1f} GB is free on this disk.\n'
+                 '  Free some space (e.g. delete a Data_cache_* folder that is no longer used) and run again.'.format(
+                     hw[0], hw[1], need / 2 ** 30, free / 2 ** 30))
+    print('Caching {} resized images in {} (one-off, about {:.1f} GB)'.format(len(missing), cache_dir(hw), need / 2 ** 30))
     loader = data.DataLoader(CacheBuilder(missing, hw), batch_size=32, num_workers=NUM_WORKERS)
     for _ in tqdm(loader, desc='Cache'):
         pass
@@ -633,22 +661,50 @@ def bce_np(y, p, eps=1e-7):
     return float(-(y * np.log(p) + (1 - y) * np.log(1 - p)).mean())
 
 
+def f1_micro_np(y_true, pred):
+    '''Micro-averaged F1 (the leaderboard score) of 0/1 predictions.'''
+    t, p = y_true > 0.5, pred > 0.5
+    return float(2 * (t & p).sum() / max(t.sum() + p.sum(), 1))
+
+
+def cutmix(x, y, alpha=1.0):
+    '''CutMix (Yun et al. 2019): a random box of every image is replaced by the same box of another
+    image of the batch; the targets are mixed in proportion to the area each image keeps.
+    x: uint8 batch (N, 3, H, W) on the GPU, y: float targets (N, classes).'''
+    n, _, h, w = x.shape
+    lam = float(np.random.beta(alpha, alpha))
+    bh, bw = int(round(h * math.sqrt(1 - lam))), int(round(w * math.sqrt(1 - lam)))
+    cy, cx = random.randrange(h), random.randrange(w)
+    y0, y1 = max(cy - bh // 2, 0), min(cy + bh // 2, h)
+    x0, x1 = max(cx - bw // 2, 0), min(cx + bw // 2, w)
+    if n < 2 or y1 <= y0 or x1 <= x0:
+        return x, y
+    perm = torch.randperm(n, device=x.device)
+    x[:, :, y0:y1, x0:x1] = x[perm][:, :, y0:y1, x0:x1]
+    lam = 1 - (y1 - y0) * (x1 - x0) / float(h * w)      # share of the original image actually kept
+    return x, lam * y + (1 - lam) * y[perm]
+
+
 def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
     '''Train one ensemble member on the training folds, keep the epoch that is best on its
     validation fold, and store that fold's predictions for weight / threshold tuning.'''
     seed_everything(SEED + number)
 
     ids, Y = xdf_dset['id'].values, Y_train
-    train_ds = read_data(ids[tr_idx], Y[tr_idx], 'train', cfg['bs'], [cfg['cache']], cfg['hw'])
+    # Training targets: the labels, or (with --soft_labels) labels blended with the out-of-fold
+    # predictions of the earlier models. Validation always uses the original labels.
+    train_ds = read_data(ids[tr_idx], Y_soft[tr_idx], 'train', cfg['bs'], [cfg['cache']], cfg['hw'])
     val_ds = read_data(ids[va_idx], Y[va_idx], 'val', cfg['bs'] * 2, [cfg['cache']])
 
     pos = Y[tr_idx].sum(0)
     pos_weight = ((len(tr_idx) - pos) / np.maximum(pos, 1)) ** args.pos_weight_power
     pos_weight = torch.tensor(np.clip(pos_weight, 1, 4), dtype=torch.float32, device=device)
     pretrained = arch != 'cnn' and not args.no_pretrained
-    print('Model {} | arch {}{} | fold {} | train {} val {} | {}x{} | batch {} | lr {} | pos_weight {}'.format(
+    print('Model {} | arch {}{} | fold {} | train {} val {} | {}x{} | batch {} | lr {} | pos_weight {} | '
+          'soft labels {} | cutmix {} (off for the last {} epochs)'.format(
         number, arch, ' (ImageNet pretrained)' if pretrained else ' (from scratch)', fold, len(tr_idx), len(va_idx),
-        cfg['hw'][0], cfg['hw'][1], cfg['bs'], cfg['lr'], np.round(pos_weight.cpu().numpy(), 2)))
+        cfg['hw'][0], cfg['hw'][1], cfg['bs'], cfg['lr'], np.round(pos_weight.cpu().numpy(), 2),
+        args.soft_labels, args.cutmix, args.cutmix_off))
 
     model, optimizer, criterion, scheduler = model_definition(arch, cfg, pos_weight, pos / len(tr_idx),
                                                               len(train_ds), n_epoch, pretrained)
@@ -666,12 +722,15 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
         t0 = time.time()
         train_loss, steps_train = 0, 0
         model.train()
+        use_cutmix = args.cutmix > 0 and epoch < n_epoch - args.cutmix_off
 
         with tqdm(total=len(train_ds), desc="Epoch {}".format(epoch)) as pbar:
 
             for xs, xtarget in train_ds:
 
                 xdata, xtarget = xs[0].to(device, non_blocking=True), xtarget.to(device, non_blocking=True)
+                if use_cutmix and random.random() < args.cutmix:
+                    xdata, xtarget = cutmix(xdata, xtarget)
 
                 optimizer.zero_grad(set_to_none=True)
 
@@ -704,13 +763,14 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
         real_labels = Y[va_idx]
         val_loss = bce_np(real_labels, val_probs)
         hlm_05 = float(((val_probs >= 0.5) != (real_labels > 0.5)).mean())
+        f1_05 = f1_micro_np(real_labels, val_probs >= 0.5)
         if args.threshold_metric == 'fixed':
-            met_val = 1 - hlm_05                    # share of correct labels at threshold 0.5
+            met_val = f1_05                         # micro-F1 at threshold 0.5 = the leaderboard score
         else:
             _, met_val = tune_thresholds(real_labels, val_probs, args.threshold_metric)
 
-        print("Epoch {}: Train loss {:.5f} - Val BCE {:.5f} Val wrong labels@0.5 {:.5f} Val score {:.5f} - {:.0f}s".format(
-            epoch, train_loss / max(steps_train, 1), val_loss, hlm_05, met_val, time.time() - t0))
+        print("Epoch {}: Train loss {:.5f}{} - Val BCE {:.5f} Val wrong labels@0.5 {:.5f} Val f1_micro@0.5 {:.5f} Val score {:.5f} - {:.0f}s".format(
+            epoch, train_loss / max(steps_train, 1), ' (cutmix)' if use_cutmix else '', val_loss, hlm_05, f1_05, met_val, time.time() - t0))
 
         if epoch == 0 and RUN_INFO['folds_left'] > 0 and not RUN_INFO['printed']:
             RUN_INFO['printed'] = True
@@ -763,10 +823,12 @@ def finalize(args):
         print('No model files found.')
         return
     states = {n: load_state(n) for n in numbers}
-    arch_of = {n: ARCHS[int(states[n]['arch_id'])] for n in numbers}
+    # Models are blended in groups: same architecture AND same input size, e.g. convnext_tiny@640x960
+    arch_of = {n: '{}@{}x{}'.format(ARCHS[int(states[n]['arch_id'])], int(states[n]['img_hw'][0]), int(states[n]['img_hw'][1]))
+               for n in numbers}
     print('\nEnsemble members:', ['{} ({})'.format(model_file(n), arch_of[n]) for n in numbers])
 
-    # ---- out-of-fold predictions, averaged per architecture
+    # ---- out-of-fold predictions, averaged per group
     archs = sorted(set(arch_of.values()))
     psum = {a: np.zeros_like(Y_train) for a in archs}
     pcnt = {a: np.zeros(len(Y_train)) for a in archs}
@@ -790,17 +852,17 @@ def finalize(args):
         oof = {a: psum[a][have] / pcnt[a][have, None] for a in archs}
         print('Out-of-fold scores on {} train images:'.format(int(have.sum())))
         for a in archs:
-            print('  {:18s} {} model(s): BCE {:.5f}  wrong labels@0.5 {:.5f}'.format(
-                a, count[a], bce_np(y, oof[a]), float(((oof[a] >= 0.5) != (y > 0.5)).mean())))
+            print('  {:26s} {} model(s): BCE {:.5f}  wrong labels@0.5 {:.5f}  f1_micro@0.5 {:.5f}'.format(
+                a, count[a], bce_np(y, oof[a]), float(((oof[a] >= 0.5) != (y > 0.5)).mean()), f1_micro_np(y, oof[a] >= 0.5)))
         if len(archs) > 1 and not args.equal_weights:
             w = blend_weights([oof[a] for a in archs], y)
             arch_w = dict(zip(archs, [float(v) for v in w]))
-            print('  ensemble weights per architecture: ' + '  '.join('{} {:.2f}'.format(a, arch_w[a]) for a in archs))
+            print('  ensemble weights per group: ' + '  '.join('{} {:.2f}'.format(a, arch_w[a]) for a in archs))
         blend = sum(arch_w[a] * oof[a] for a in archs)
         half = np.full(OUTPUTS_a, 0.5, dtype=np.float32)
         tuned, _ = tune_thresholds(y, blend, 'acc' if args.threshold_metric == 'fixed' else args.threshold_metric)
         thresholds = half if args.threshold_metric == 'fixed' else tuned
-        mets = ['f1_macro', 'hlm', 'acc']
+        mets = ['f1_micro', 'f1_macro', 'hlm', 'acc']
         m05 = metrics_func(mets, [], y, apply_thresholds(blend, half))
         mtu = metrics_func(mets, [], y, apply_thresholds(blend, tuned))
         print('  ENSEMBLE           BCE {:.5f}'.format(bce_np(y, blend)))
@@ -822,6 +884,12 @@ def finalize(args):
             print('NOTE: {} got weight 0. Its model files are not used and need not be uploaded '
                   '(move them out of this folder and run --finalize_only again).'.format(a))
 
+    # Test-time augmentation: 4 flipped views per model for up to 5 models, 2 for a larger ensemble
+    # (10 models x 2 views cost the same as 5 models x 4 views). Stored inside every .pt file.
+    n_used = sum(1 for n in numbers if arch_w[arch_of[n]] > 0)
+    tta_views = args.tta if args.tta > 0 else (4 if n_used <= 5 else 2)
+    print('Test-time augmentation: {} flipped view(s) per model, {} model(s) used'.format(tta_views, n_used))
+
     # one summary per model file; remove summaries left over from earlier runs
     for f in os.listdir('.'):
         if re.match(r'^summary_{}\d*\.txt$'.format(re.escape(NICKNAME)), f):
@@ -832,6 +900,7 @@ def finalize(args):
         state = states[n]
         state['thresholds'] = torch.tensor(thresholds)
         state['ens_weight'] = torch.tensor(arch_w[arch_of[n]] / count[arch_of[n]], dtype=torch.float32)
+        state['tta_views'] = torch.tensor(int(tta_views))
         if not args.fp32:
             # store the backbone weights in half precision: files are half the size to upload.
             # (running statistics stay float32; everything is converted back when loaded)
@@ -854,7 +923,7 @@ def finalize(args):
     probs = predict_probs(model_list, test_ds, desc='Test')
     pred_labels = apply_thresholds(probs, thresholds)
 
-    test_metrics = metrics_func(['f1_macro', 'hlm', 'acc'], [], Y_test, pred_labels)
+    test_metrics = metrics_func(['f1_micro', 'f1_macro', 'hlm', 'acc'], [], Y_test, pred_labels)
     xstrres = "Test split, {} model(s): BCE {:.5f}".format(len(model_list), bce_np(Y_test, probs))
     for met, dat in test_metrics.items():
         xstrres = xstrres + ' Test ' + met + ' {:.5f}'.format(dat)
@@ -959,7 +1028,16 @@ if __name__ == '__main__':
     parser.add_argument("--epochs", default=None, type=int)
     parser.add_argument("--batch_size", default=None, type=int)
     parser.add_argument("--lr", default=None, type=float)
-    parser.add_argument("--hw", default=None, type=str, help="network input height,width e.g. 384,576 (default: per architecture)")
+    parser.add_argument("--hw", default=None, type=str,
+                        help="network input height,width e.g. 640,960 (default: per architecture); the image cache uses the same size")
+    parser.add_argument("--soft_labels", default=0.0, type=float,
+                        help="self-distillation: target = (1-a)*label + a*out-of-fold prediction of earlier models (0 = off, try 0.3)")
+    parser.add_argument("--teacher", default=None, type=str,
+                        help="model numbers whose oof files are the teacher, e.g. 1,2,3,4,5 (default: every oof file not being re-trained now)")
+    parser.add_argument("--cutmix", default=0.0, type=float, help="share of training batches that get CutMix (0 = off, try 0.5)")
+    parser.add_argument("--cutmix_off", default=2, type=int, help="no CutMix in the last N epochs")
+    parser.add_argument("--tta", default=0, type=int, choices=[0, 1, 2, 4],
+                        help="flipped views per model at test time (0 = automatic: 4 up to 5 models, otherwise 2)")
     parser.add_argument("--pos_weight_power", default=0.0, type=float,
                         help="0 = plain BCE (default, matches the leaderboard); 0.5 = up-weight rare classes")
     # The leaderboard is BCE on the submitted 0/1 labels: every wrong label costs the same, and for a
@@ -1005,6 +1083,7 @@ if __name__ == '__main__':
             cfg['lr'] = args.lr
         if args.hw:
             cfg['hw'] = tuple(int(v) for v in args.hw.split(','))
+            cfg['cache'] = cfg['hw']        # read images pre-shrunk to exactly the size the network sees
         n_epoch = args.epochs or cfg['epochs']
 
         folds = range(args.nfolds) if args.folds is None else [int(f) for f in args.folds.split(',')]
@@ -1019,6 +1098,43 @@ if __name__ == '__main__':
                              '  - to start a new ensemble: move the old model_{2}*.pt and oof_{2}*.npz files to another folder\n'
                              '  - to add to the ensemble: pass --first N with unused numbers\n'
                              '  - to replace it: pass --overwrite'.format(model_file(number), old_arch, NICKNAME))
+
+        # ---- soft labels (self-distillation). Every train image has an out-of-fold prediction from an
+        # earlier model that never trained on it. Blending it into the target tells the new model how
+        # ambiguous an image is instead of forcing a hard 0/1 on labels that are not consistent.
+        Y_soft = Y_train
+        if args.soft_labels > 0:
+            if args.teacher:
+                teacher_numbers = [int(v) for v in args.teacher.split(',')]
+            else:
+                found = [re.match(r'^oof_{}(\d+)\.npz$'.format(re.escape(NICKNAME)), f) for f in os.listdir('.')]
+                teacher_numbers = sorted(int(m.group(1)) for m in found if m and int(m.group(1)) not in number_of.values())
+            psum, pcnt, used = np.zeros_like(Y_train), np.zeros(len(Y_train)), []
+            for n in teacher_numbers:
+                f = 'oof_{}{}.npz'.format(NICKNAME, n)
+                if os.path.exists(f):
+                    z = np.load(f)
+                    if z['idx'].max() >= len(Y_train) or z['probs'].shape[1] != OUTPUTS_a:
+                        sys.exit('STOP: {} does not belong to this training set.'.format(f))
+                    psum[z['idx']] += z['probs']
+                    pcnt[z['idx']] += 1
+                    used.append(n)
+            have = pcnt > 0
+            if have.sum() == 0:
+                sys.exit('STOP: --soft_labels needs the out-of-fold predictions of earlier models, but no oof_{0}<N>.npz\n'
+                         '  file was found in this folder. Copy oof_{0}1.npz ... oof_{0}5.npz (and model_{0}1.pt ... 5.pt) of the\n'
+                         '  previous submission here, or run without --soft_labels.'.format(NICKNAME))
+            teacher = psum[have] / pcnt[have, None]
+            wrong = float(((teacher >= 0.5) != (Y_train[have] > 0.5)).mean())
+            if wrong > 0.10:
+                sys.exit('STOP: the teacher predictions disagree with {:.1%} of the labels: the oof files do not match '
+                         'this training set (or the teacher is too weak to learn from).'.format(wrong))
+            Y_soft = Y_train.copy()
+            Y_soft[have] = (1 - args.soft_labels) * Y_train[have] + args.soft_labels * teacher
+            print('Soft labels: {:.2f} * label + {:.2f} * teacher. Teacher = oof of models {} | covers {} of {} train images | '
+                  'teacher wrong labels@0.5 {:.5f} | {} targets moved by more than 0.1'.format(
+                      1 - args.soft_labels, args.soft_labels, used, int(have.sum()), len(Y_train), wrong,
+                      int((np.abs(Y_soft - Y_train) > 0.1).sum())))
 
         build_cache(list(xdf_data['id']), cfg['cache'])
 

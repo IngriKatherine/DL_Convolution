@@ -7,7 +7,9 @@
 # Loads every model_Matthew.pt / model_Matthew1.pt, model_Matthew2.pt ... found in the local
 # directory, averages their predictions (ensemble) and writes results_Matthew.xlsx and one
 # summary file per model (summary_Matthew1.txt ...). Architecture, input size, ensemble weight
-# and thresholds are read from the .pt files; no pretrained weights are downloaded.
+# thresholds and the number of test-time flips are read from the .pt files; no pretrained weights
+# are downloaded. Any number of models (and of input sizes) is accepted: each original image is
+# decoded once and shrunk to every size the models need.
 import random
 import re
 import time
@@ -68,7 +70,7 @@ OLD_CACHE_HW = (384, 576)   # models saved before the cache size was stored insi
 CACHE_JPEG_QUALITY = 97
 MEAN = [0.485, 0.456, 0.406]
 STD = [0.229, 0.224, 0.225]
-TTA = True              # test-time augmentation: average the 4 flips
+TTA = True              # test-time augmentation: average flipped views (how many: stored in the .pt files)
 FIX_EMPTY = True        # every image has at least one class: repair all-zero rows when that is the better bet
 
 
@@ -196,6 +198,7 @@ class Net(nn.Module):
         self.register_buffer('std', 255 * torch.tensor(STD).view(1, 3, 1, 1))
         self.register_buffer('thresholds', torch.full((outputs,), 0.5))
         self.register_buffer('ens_weight', torch.tensor(1.0))
+        self.register_buffer('tta_views', torch.tensor(4))    # flipped views averaged at test time: 1, 2 or 4
 
     def forward(self, x):
         x = x.float()
@@ -231,6 +234,7 @@ def load_state(number):
     state = {k: (v.float() if v.is_floating_point() else v) for k, v in state.items()}
     state.setdefault('cache_hw', torch.tensor(list(OLD_CACHE_HW)))
     state.setdefault('ens_weight', torch.tensor(1.0))
+    state.setdefault('tta_views', torch.tensor(4))          # models saved before this was stored: 4 flips
     return state
 
 
@@ -247,10 +251,13 @@ def cache_hw_of(model):
 
 
 def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
-    '''Weighted mean sigmoid probability over all models (and the 4 flips if tta).
+    '''Weighted mean sigmoid probability over all models (and the flipped views if tta).
     The loader yields one image tensor per cache size in loader.dataset.hws.
-    amp=False: full float32 precision, so the submitted labels are reproducible on any machine.'''
+    amp=False: full float32 precision, so the submitted labels are reproducible on any machine.
+    The number of flipped views (4, 2 or 1) is stored in the .pt files by the training script:
+    a large ensemble uses fewer views per model so that the test script still finishes quickly.'''
     amp = amp and USE_AMP
+    n_views = min(int(m.tta_views) for m in model_list) if tta else 1
     for m in model_list:
         m.eval()
     weights = [float(m.ens_weight) for m in model_list]
@@ -266,8 +273,10 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
                 if w == 0:
                     continue
                 views = [xs[s]]
-                if tta:
-                    views += [xs[s].flip(-1), xs[s].flip(-2), xs[s].flip(-1).flip(-2)]
+                if n_views >= 2:
+                    views.append(xs[s].flip(-1))
+                if n_views >= 4:
+                    views += [xs[s].flip(-2), xs[s].flip(-1).flip(-2)]
                 pm = 0
                 for v in views:
                     with torch.autocast(device_type='cuda' if amp else 'cpu', enabled=amp):
@@ -404,7 +413,7 @@ class Dataset(data.Dataset):
         return xs, y                        # uint8; Net.forward normalises on the GPU
 
 
-def read_data(target_type, hws, num_workers=NUM_WORKERS):
+def read_data(target_type, hws, num_workers=NUM_WORKERS, batch_size=BATCH_SIZE):
     ## Only the test set
     ## xdf_dset_test ( data set )
 
@@ -412,7 +421,7 @@ def read_data(target_type, hws, num_workers=NUM_WORKERS):
 
     targets = [[int(e) for e in s.split(",")] for s in xdf_dset_test['target_class']]
 
-    params = {'batch_size': BATCH_SIZE,
+    params = {'batch_size': batch_size,
               'shuffle': False,
               'num_workers': num_workers,
               'pin_memory': device != 'cpu'}
@@ -456,21 +465,26 @@ def test_model(list_of_metrics, list_of_agg , pretrained = False):
 
     t0 = time.time()
     model_list, criterion  = model_definition(pretrained)
-    print('Device: {} | models: {} ({} used)'.format(device, [model_file(n) for n in list_model_numbers()], len(model_list)))
-
     ## read_data creates the dataloader: one image tensor per cache size the models were trained on
     hws = sorted(set(cache_hw_of(m) for m in model_list))
+    print('Device: {} | models: {} ({} used) | input sizes: {} | flipped views per model: {}'.format(
+        device, [model_file(n) for n in list_model_numbers()], len(model_list),
+        ['{}x{}'.format(*hw) for hw in hws], min(int(m.tta_views) for m in model_list) if TTA else 1))
     test_ds = read_data(target_type = 2, hws = hws)
 
     #  Create the evalution
     try:
         probs = predict_probs(model_list, test_ds, desc='Testing')
     except Exception as e:
-        if test_ds.num_workers == 0:
+        if test_ds.num_workers == 0 and test_ds.batch_size <= 4:
             raise
-        # e.g. not enough shared memory for loader processes: read the images in the main process
-        print('Data loader failed ({}), retrying without worker processes'.format(type(e).__name__))
-        test_ds = read_data(target_type = 2, hws = hws, num_workers = 0)
+        # e.g. not enough shared memory for loader processes, or not enough GPU memory for a large
+        # ensemble: read the images in the main process, in small batches
+        print('Prediction failed ({}), retrying without worker processes and with batch size 4'.format(type(e).__name__))
+        del test_ds
+        if device != 'cpu':
+            torch.cuda.empty_cache()
+        test_ds = read_data(target_type = 2, hws = hws, num_workers = 0, batch_size = 4)
         probs = predict_probs(model_list, test_ds, desc='Testing')
 
     # Per-class thresholds tuned during training and stored inside the .pt files
@@ -556,7 +570,7 @@ if __name__ == '__main__':
 
     OUTPUTS_a = len(class_names)
 
-    list_of_metrics = ['f1_macro', 'hlm', 'acc']
+    list_of_metrics = ['f1_micro', 'f1_macro', 'hlm', 'acc']
     list_of_agg = []
 
     test_model(list_of_metrics, list_of_agg, pretrained=False)
