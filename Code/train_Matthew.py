@@ -10,6 +10,16 @@
 #   python3 train_Matthew.py --arch cnn                       # own CNN trained from scratch
 #   python3 train_Matthew.py --finalize_only                  # re-tune weights/thresholds, rewrite results
 #
+# Day 5 additions (with AI assistance, Claude, Anthropic):
+#   * more augmentation: grayscale copies (--gray), blur, noise, jpeg re-compression, MixUp (--mixup),
+#     random crops keep at least --min_area of the image
+#   * background removal (--bg): U^2-Net (Qin et al. 2020, https://github.com/xuebinqin/U-2-Net) with the
+#     weights released by rembg (https://github.com/danielgatis/rembg), run in PyTorch on the GPU
+#   * vision transformers: vit_b_16 (torchvision, SWAG weights, Singh et al. 2022) and swin_v2_s / swin_v2_b
+#     (Liu et al. 2022, arXiv:2111.09883)
+#   python3 train_Matthew.py --arch vit_b_16 --hw 448,672 --first 11 --bg --soft_labels 0.2 --cutmix 0.3 --mixup 0.2
+#   python3 train_Matthew.py --arch swin_v2_s --hw 640,960 --first 16 --bg --soft_labels 0.2 --cutmix 0.3 --mixup 0.2
+#
 # Day 4 recipe (adds 5 models, numbers 6-10, to the models 1-5 already in this folder):
 #   python3 train_Matthew.py --arch convnext_tiny --hw 640,960 --first 6 --epochs 10 --soft_labels 0.3 --cutmix 0.5
 #     --hw 640,960      larger input (a 640x960 image cache is built once)
@@ -73,6 +83,11 @@ CFG = {
     'convnext_tiny':     dict(PRE, bs=16, lr=1e-4, wd=5e-2, llrd=0.8),
     'convnext_small':    dict(PRE, bs=10, lr=1e-4, wd=5e-2, llrd=0.8),
     'convnext_base':     dict(PRE, bs=8,  lr=8e-5, wd=5e-2, llrd=0.8),
+    # Vision transformers. ViT-B/16: 448x672 = 28x42 = 1176 patches (input must be a multiple of 16).
+    # Swin-V2 (windowed attention, cost grows linearly with the image size) works at any size.
+    'vit_b_16':          dict(hw=(448, 672), cache=(448, 672), epochs=10, bs=8, lr=5e-5, wd=5e-2, llrd=0.75),
+    'swin_v2_s':         dict(PRE, epochs=10, bs=8, lr=1e-4, wd=5e-2, llrd=0.8),
+    'swin_v2_b':         dict(PRE, epochs=10, bs=6, lr=8e-5, wd=5e-2, llrd=0.8),
 }
 
 # ======================= SHARED WITH test_Matthew.py (keep identical) =======================
@@ -84,8 +99,19 @@ NUM_WORKERS = min(8, os.cpu_count() or 1)  # g5.xlarge has 4 vCPUs -> 4 loader p
 
 # Architectures are stored in the .pt file as an index into this list: only ever APPEND to it.
 ARCHS = ['cnn', 'resnet18', 'resnet50', 'efficientnet_v2_s', 'convnext_tiny', 'convnext_small', 'densenet121',
-         'convnext_base', 'efficientnet_v2_m']
+         'convnext_base', 'efficientnet_v2_m', 'vit_b_16', 'swin_v2_s', 'swin_v2_b']
 DROP_PATH = {'convnext_tiny': 0.1, 'convnext_small': 0.2, 'convnext_base': 0.3}   # stochastic depth
+# (Swin-V2 keeps torchvision's own stochastic depth: 0.3 for swin_v2_s, 0.5 for swin_v2_b)
+VIT_PATCH = 16          # vit_b_16: input height and width must be multiples of 16
+
+# Background removal: U^2-Net (Qin et al. 2020) with the weights released by rembg
+# (https://github.com/danielgatis/rembg), re-implemented below in PyTorch so it runs on the GPU and
+# needs no extra package. Models trained with --bg store bg_removed=1 in their .pt file; their images
+# get the background blacked out, both when the training cache is built and in the test script.
+# Older models (bg_removed=0) are unaffected.
+BG_MIN_AREA = 0.05      # if less than 5% of the picture is kept, the mask failed: keep the whole image
+BG_MARGIN = 0.02        # grow the mask by 2% of the image size so lesions on the leaf edge are never cut
+BG_CHUNK = 4            # images per U^2-Net forward pass (memory)
 
 OLD_CACHE_HW = (384, 576)   # models saved before the cache size was stored inside the .pt file
 CACHE_JPEG_QUALITY = 97
@@ -95,13 +121,267 @@ TTA = True              # test-time augmentation: average flipped views (how man
 FIX_EMPTY = True        # every image has at least one class: repair all-zero rows when that is the better bet
 
 
+def as_source(hw):
+    '''Image source key (height, width, background removed 0/1). Plain (h, w) means background kept.'''
+    hw = tuple(int(v) for v in hw)
+    return hw if len(hw) == 3 else hw + (0,)
+
+
+_BG = {}
+
+
+U2NET_URL = 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx'
+U2NET_SHA256 = '8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491'
+
+
+class _ConvRelu(nn.Module):
+    '''REBNCONV of U^2-Net with its batch norm folded into the convolution (as in the released file).'''
+    def __init__(self, cin, cout, dil=1):
+        super(_ConvRelu, self).__init__()
+        self.conv = nn.Conv2d(cin, cout, 3, padding=dil, dilation=dil)
+
+    def forward(self, x):
+        return torch.relu(self.conv(x))
+
+
+def _up(x, ref):
+    return F.interpolate(x, size=ref.shape[2:], mode='bilinear', align_corners=False)
+
+
+class _RSU(nn.Module):
+    '''Residual U-block RSU-L (Qin et al. 2020). levels = L; dilated=True gives RSU-4F (no pooling).'''
+    def __init__(self, levels, cin, mid, cout, dilated=False):
+        super(_RSU, self).__init__()
+        self.levels, self.dilated = levels, dilated
+        self.cin = _ConvRelu(cin, cout)
+        d = [1, 2, 4, 8] if dilated else [1] * (levels - 1) + [2]
+        self.enc = nn.ModuleList([_ConvRelu(cout if i == 0 else mid, mid, d[i]) for i in range(levels)])
+        self.dec = nn.ModuleList([_ConvRelu(mid * 2, cout if i == 0 else mid, d[i]) for i in range(levels - 1)])
+
+    def forward(self, x):
+        hxin = self.cin(x)
+        hs, hx = [], hxin
+        for i, layer in enumerate(self.enc):
+            if i > 0 and not self.dilated and i < self.levels - 1:
+                hx = F.max_pool2d(hx, 2, 2, ceil_mode=True)
+            hx = layer(hx)
+            hs.append(hx)
+        hx = hs[-1]
+        for i in range(self.levels - 2, -1, -1):
+            hx = self.dec[i](torch.cat([hx, hs[i]], 1))
+            if i > 0 and not self.dilated:
+                hx = _up(hx, hs[i - 1])
+        return hx + hxin
+
+
+class U2Net(nn.Module):
+    '''U^2-Net salient-object network (Qin et al. 2020, https://github.com/xuebinqin/U-2-Net), used for
+    background removal with the weights released by rembg (https://github.com/danielgatis/rembg).
+    Re-implemented in PyTorch so that it runs on the GPU and needs no extra package.'''
+    def __init__(self):
+        super(U2Net, self).__init__()
+        self.stages = nn.ModuleList([_RSU(7, 3, 32, 64), _RSU(6, 64, 32, 128), _RSU(5, 128, 64, 256),
+                                     _RSU(4, 256, 128, 512), _RSU(4, 512, 256, 512, True), _RSU(4, 512, 256, 512, True)])
+        self.dstages = nn.ModuleList([_RSU(4, 1024, 256, 512, True), _RSU(4, 1024, 128, 256), _RSU(5, 512, 64, 128),
+                                      _RSU(6, 256, 32, 64), _RSU(7, 128, 16, 64)])
+        self.side = nn.ModuleList([nn.Conv2d(c, 1, 3, padding=1) for c in (64, 64, 128, 256, 512, 512)])
+        self.outconv = nn.Conv2d(6, 1, 1)
+
+    def forward(self, x):
+        hs = []
+        for i, st in enumerate(self.stages):
+            if i > 0:
+                x = F.max_pool2d(x, 2, 2, ceil_mode=True)
+            x = st(x)
+            hs.append(x)
+        dec = [hs[5]]
+        for j, st in enumerate(self.dstages):
+            skip = hs[4 - j]
+            x = st(torch.cat([_up(x, skip), skip], 1))
+            dec.append(x)
+        # dec = [hx6, hx5d, hx4d, hx3d, hx2d, hx1d]
+        d1 = self.side[0](dec[5])
+        sides = [d1] + [_up(self.side[k](dec[5 - k]), d1) for k in range(1, 6)]
+        return torch.sigmoid(self.outconv(torch.cat(sides, 1)))
+
+
+def _onnx_initializers(raw):
+    '''Minimal reader for the weights of an .onnx file (protobuf), so that no onnx package is needed.
+    Returns ({name: float32 array}, [(weight name, bias name) of every Conv node in graph order]).'''
+    def varint(b, i):
+        r = s = 0
+        while True:
+            c = b[i]
+            i += 1
+            r |= (c & 0x7F) << s
+            s += 7
+            if c < 0x80:
+                return r, i
+
+    def fields(b):
+        i, n = 0, len(b)
+        while i < n:
+            key, i = varint(b, i)
+            f, t = key >> 3, key & 7
+            if t == 0:
+                v, i = varint(b, i)
+            elif t == 2:
+                ln, i = varint(b, i)
+                v, i = b[i:i + ln], i + ln
+            elif t == 1:
+                v, i = b[i:i + 8], i + 8
+            elif t == 5:
+                v, i = b[i:i + 4], i + 4
+            else:
+                raise ValueError('unsupported protobuf wire type')
+            yield f, t, v
+
+    graph = [v for f, t, v in fields(raw) if f == 7][0]              # ModelProto.graph
+    tensors, convs = {}, []
+    for f, t, v in fields(graph):
+        if f == 5:                                                   # GraphProto.initializer (TensorProto)
+            dims, name, data, fdata = [], None, None, []
+            for g, tt, w in fields(v):
+                if g == 1:
+                    if tt == 0:
+                        dims.append(w)
+                    else:                                            # packed dims
+                        j = 0
+                        while j < len(w):
+                            d, j = varint(w, j)
+                            dims.append(d)
+                elif g == 8:
+                    name = w.decode()
+                elif g == 9:
+                    data = w
+                elif g == 4:
+                    fdata.append(w)
+            arr = np.frombuffer(data, dtype='<f4') if data is not None else np.frombuffer(b''.join(fdata), dtype='<f4')
+            tensors[name] = arr.reshape(dims).copy()
+        elif f == 1:                                                 # GraphProto.node (NodeProto)
+            ins, op = [], None
+            for g, tt, w in fields(v):
+                if g == 1:
+                    ins.append(w.decode())
+                elif g == 4:
+                    op = w.decode()
+            if op == 'Conv':
+                convs.append((ins[1], ins[2] if len(ins) > 2 else None))
+    return tensors, convs
+
+
+def load_u2net():
+    '''U^2-Net on the device: downloads the released weights once (checked by sha256) into the torch
+    hub folder, copies them into the PyTorch module in execution order and checks every shape.'''
+    if 'net' in _BG:
+        return _BG['net']
+    file = os.path.join(os.getcwd(), 'u2net.onnx')     # a copy next to the script is used first
+    if not os.path.exists(file):
+        folder = os.path.join(torch.hub.get_dir(), 'u2net')
+        os.makedirs(folder, exist_ok=True)
+        file = os.path.join(folder, 'u2net.onnx')
+    if not os.path.exists(file):
+        print('Downloading the U^2-Net background-removal weights (176 MB, once) to', file)
+        torch.hub.download_url_to_file(U2NET_URL, file + '.part', hash_prefix=None, progress=True)
+        os.replace(file + '.part', file)
+    import hashlib
+    with open(file, 'rb') as fh:
+        raw = fh.read()
+    if hashlib.sha256(raw).hexdigest() != U2NET_SHA256:
+        os.remove(file)
+        raise IOError('{} is damaged (checksum mismatch): it was deleted, run again to download it again'.format(file))
+    tensors, conv_nodes = _onnx_initializers(raw)
+    net = U2Net()
+    order = []                                       # the module's convolutions in execution order
+    hooks = [m.register_forward_hook(lambda m, i, o: order.append(m)) for m in net.modules() if isinstance(m, nn.Conv2d)]
+    with torch.no_grad():
+        net(torch.zeros(1, 3, 64, 64))
+    for h in hooks:
+        h.remove()
+    if len(order) != len(conv_nodes):
+        raise RuntimeError('U^2-Net: {} convolutions in the module, {} in the file'.format(len(order), len(conv_nodes)))
+    with torch.no_grad():
+        for m, (wn, bn) in zip(order, conv_nodes):
+            w, b = torch.from_numpy(tensors[wn]), torch.from_numpy(tensors[bn])
+            if w.shape != m.weight.shape or b.shape != m.bias.shape:
+                raise RuntimeError('U^2-Net: weight shape mismatch {} vs {}'.format(tuple(w.shape), tuple(m.weight.shape)))
+            m.weight.copy_(w)
+            m.bias.copy_(b)
+    _BG['net'] = net.to(device).eval()
+    return _BG['net']
+
+
+def background_masks(x):
+    '''x: uint8 RGB batch (N, 3, H, W) on the device -> leaf mask (N, 1, H, W) in 0..1, computed like
+    rembg does for U^2-Net (320x320 input, scaled by the image maximum, ImageNet normalisation,
+    min-max scaled output), in float32 without TF32 so the same image always gives the same mask.'''
+    net = load_u2net()
+    n, _, h, w = x.shape
+    with torch.no_grad(), torch.backends.cudnn.flags(enabled=True, benchmark=False, deterministic=True, allow_tf32=False):
+        prev = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            z = F.interpolate(x.float(), size=(320, 320), mode='bilinear', align_corners=False, antialias=True)
+            z = z / z.amax(dim=(1, 2, 3), keepdim=True).clamp_min(1.0)
+            z = (z - torch.tensor(MEAN, device=x.device).view(1, 3, 1, 1)) / torch.tensor(STD, device=x.device).view(1, 3, 1, 1)
+            # 4 images at a time: U^2-Net keeps large full-resolution activations (about 1 GB per 4 images)
+            p = torch.cat([net(z[i:i + BG_CHUNK]) for i in range(0, n, BG_CHUNK)])
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev
+        lo = p.amin(dim=(1, 2, 3), keepdim=True)
+        hi = p.amax(dim=(1, 2, 3), keepdim=True)
+        p = (p - lo) / (hi - lo).clamp_min(1e-6)
+        return F.interpolate(p, size=(h, w), mode='bilinear', align_corners=False).clamp(0, 1)
+
+
+def remove_background_batch(x):
+    '''x: uint8 RGB batch (N, 3, H, W) on the device -> same batch with everything but the leaf black.
+    The mask is grown by BG_MARGIN of the image size (so lesions on the leaf edge are never cut) and
+    softened; if the mask keeps less than BG_MIN_AREA of the picture it failed and the image is kept.'''
+    m = background_masks(x)
+    h, w = x.shape[2:]
+    k = max(3, int(round(BG_MARGIN * max(h, w)))) | 1               # odd kernel size
+    with torch.no_grad():
+        m = (m > 0.5).float()                                           # leaf or not: no half-dimmed areas
+        keep_all = (m.mean(dim=(1, 2, 3)) < BG_MIN_AREA).view(-1, 1, 1, 1)
+        m = F.max_pool2d(m, k, 1, k // 2)                               # dilation
+        m = F.avg_pool2d(F.pad(m, [k // 2] * 4, mode='replicate'), k, 1)  # soft edge
+        m = torch.where(keep_all, torch.ones_like(m), m)
+        return (x.float() * m + 0.5).clamp(0, 255).to(torch.uint8)
+
+
+def jpeg_roundtrip(img_rgb):
+    '''RGB uint8 -> the same image after one quality-CACHE_JPEG_QUALITY jpg encode/decode (as in the cache).'''
+    bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+    bgr = cv2.imdecode(cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])[1], cv2.IMREAD_COLOR)
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def finish_background(xs, sources):
+    '''Loader output for the test split -> model input. For each background-removed source the loader
+    delivers the plain resized images; here the leaf is cut out on the GPU and the result goes through
+    the same single jpg encode/decode as the training cache, so the model sees exactly the cached pixels.'''
+    out = []
+    for x, src in zip(xs, sources):
+        if src[2]:
+            y = remove_background_batch(x.to(device)).permute(0, 2, 3, 1).cpu().numpy()
+            y = np.stack([jpeg_roundtrip(np.ascontiguousarray(im)) for im in y])
+            x = torch.from_numpy(y).permute(0, 3, 1, 2).contiguous()
+        out.append(x)
+    return out
+
+
 def load_images(file, hws, jpeg=True):
-    '''Original jpg -> one RGB uint8 array per requested (height, width).
-    Used to build the training cache and by the test script, so both see identical pixels.'''
+    '''Original jpg -> one RGB uint8 array per requested source (height, width[, background removed]).
+    Used to build the training cache and by the test script, so both see identical pixels.
+    For a background-removed source the image is returned resized only: the caller cuts out the leaf
+    on the GPU (remove_background_batch) and then applies the jpg encode/decode (jpeg_roundtrip).'''
     reduced = cv2.imread(file, cv2.IMREAD_REDUCED_COLOR_2)      # decode at half size: about 2x faster
     full = None
     out = []
-    for hw in hws:
+    for src in hws:
+        src = as_source(src)
+        hw = src[:2]
         img = reduced
         if img is None or min(img.shape[:2]) < hw[0]:
             if full is None:
@@ -112,6 +392,11 @@ def load_images(file, hws, jpeg=True):
         if img.shape[0] > img.shape[1]:                         # portrait -> landscape
             img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
         img = cv2.resize(img, (hw[1], hw[0]), interpolation=cv2.INTER_AREA)
+        if src[2]:
+            # background removal runs on the GPU in the main process (remove_background_batch);
+            # the loader only delivers the plain resized image for this source
+            out.append(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+            continue
         # The training cache stores this image as a quality-97 jpg. Do the same encode/decode here so
         # that the test script feeds the models exactly the pixels they were trained and tuned on.
         # (jpeg=False is used only when writing the cache file itself, which does the single encode.)
@@ -186,9 +471,44 @@ class CNN(nn.Module):
         return self.linear(self.drop(x))
 
 
-def build_backbone(arch, outputs, pretrained):
+class ViT(nn.Module):
+    '''Vision Transformer ViT-B/16 (torchvision) for any rectangular input size.
+    Pretrained weights: SWAG end-to-end (weakly supervised on Instagram images, fine-tuned on
+    ImageNet at 384x384; Singh et al. 2022, arXiv:2201.08371). The image is cut into 16x16 patches
+    (patch embedding = one 16x16 stride-16 convolution); the learned position embedding of the
+    24x24 pretraining grid is resized (bicubic) to the grid of the image size used here.'''
+    def __init__(self, outputs, img_hw, pretrained):
+        super(ViT, self).__init__()
+        gh, gw = int(img_hw[0]) // VIT_PATCH, int(img_hw[1]) // VIT_PATCH
+        if pretrained:
+            vit = models.vit_b_16(weights='IMAGENET1K_SWAG_E2E_V1')
+            pe = vit.encoder.pos_embedding.data
+            g = int(round(math.sqrt(pe.shape[1] - 1)))
+            grid = pe[:, 1:].reshape(1, g, g, -1).permute(0, 3, 1, 2)
+            grid = F.interpolate(grid, size=(gh, gw), mode='bicubic', align_corners=False)
+            pe = torch.cat([pe[:, :1], grid.permute(0, 2, 3, 1).reshape(1, gh * gw, -1)], 1)
+        else:
+            vit = models.vit_b_16(weights=None)
+            pe = torch.zeros(1, 1 + gh * gw, vit.hidden_dim)
+        vit.encoder.pos_embedding = nn.Parameter(pe)
+        vit.heads.head = nn.Linear(vit.hidden_dim, outputs)
+        self.vit = vit
+
+    def forward(self, x):
+        v = self.vit
+        x = v.conv_proj(x)                                  # (N, 768, H/16, W/16): patch embedding
+        x = x.flatten(2).transpose(1, 2)                    # (N, tokens, 768)
+        x = torch.cat([v.class_token.expand(x.shape[0], -1, -1), x], 1)
+        x = v.encoder.dropout(x + v.encoder.pos_embedding)
+        x = v.encoder.ln(v.encoder.layers(x))
+        return v.heads(x[:, 0])                             # class token -> 6 outputs
+
+
+def build_backbone(arch, outputs, pretrained, img_hw=None):
     if arch == 'cnn':
         return CNN(outputs)
+    if arch == 'vit_b_16':
+        return ViT(outputs, img_hw, pretrained)
     fn = getattr(models, arch)
     kwargs = {'stochastic_depth_prob': DROP_PATH[arch]} if arch in DROP_PATH else {}
     try:                                     # torchvision >= 0.13
@@ -200,6 +520,8 @@ def build_backbone(arch, outputs, pretrained):
         net.fc = nn.Linear(net.fc.in_features, outputs)
     elif arch == 'densenet121':
         net.classifier = nn.Linear(net.classifier.in_features, outputs)
+    elif arch.startswith('swin'):
+        net.head = nn.Linear(net.head.in_features, outputs)
     else:                                    # efficientnet / convnext
         net.classifier[-1] = nn.Linear(net.classifier[-1].in_features, outputs)
     return net
@@ -209,9 +531,10 @@ class Net(nn.Module):
     '''Backbone + everything the test script needs, stored as buffers inside the state_dict:
     architecture id, input size, cache size, normalisation, ensemble weight and the tuned
     per-class thresholds.  Input: uint8 RGB batch (N, 3, H, W) with values 0..255.'''
-    def __init__(self, arch, outputs, img_hw, cache_hw=OLD_CACHE_HW, pretrained=False):
+    def __init__(self, arch, outputs, img_hw, cache_hw=OLD_CACHE_HW, pretrained=False, bg=0):
         super(Net, self).__init__()
-        self.net = build_backbone(arch, outputs, pretrained)
+        self.net = build_backbone(arch, outputs, pretrained, img_hw)
+        self.register_buffer('bg_removed', torch.tensor(int(bg)))    # 1: trained on background-removed images
         self.register_buffer('arch_id', torch.tensor(ARCHS.index(arch)))
         self.register_buffer('img_hw', torch.tensor([int(img_hw[0]), int(img_hw[1])]))
         self.register_buffer('cache_hw', torch.tensor([int(cache_hw[0]), int(cache_hw[1])]))
@@ -256,19 +579,22 @@ def load_state(number):
     state.setdefault('cache_hw', torch.tensor(list(OLD_CACHE_HW)))
     state.setdefault('ens_weight', torch.tensor(1.0))
     state.setdefault('tta_views', torch.tensor(4))          # models saved before this was stored: 4 flips
+    state.setdefault('bg_removed', torch.tensor(0))         # models saved before background removal existed
     return state
 
 
 def load_model(number, outputs):
     state = load_state(number)
     arch = ARCHS[int(state['arch_id'])]
-    model = Net(arch, outputs, [int(v) for v in state['img_hw']], [int(v) for v in state['cache_hw']])
+    model = Net(arch, outputs, [int(v) for v in state['img_hw']], [int(v) for v in state['cache_hw']],
+                bg=int(state['bg_removed']))
     model.load_state_dict(state)
     return model.to(device).eval()
 
 
 def cache_hw_of(model):
-    return (int(model.cache_hw[0]), int(model.cache_hw[1]))
+    '''Image source of a model: (cache height, cache width, background removed 0/1).'''
+    return (int(model.cache_hw[0]), int(model.cache_hw[1]), int(model.bg_removed))
 
 
 def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
@@ -288,6 +614,8 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
     out = []
     with torch.no_grad():
         for xs, _ in tqdm(loader, desc=desc):
+            if getattr(loader.dataset, 'raw_bg', False):          # test script: cut out the leaf (GPU)
+                xs = finish_background(xs, loader.dataset.hws)
             xs = [x.to(device, non_blocking=True) for x in xs]
             p = 0
             for m, w, s in zip(model_list, weights, source):
@@ -405,8 +733,9 @@ def metrics_func(metrics, aggregates, y_true, y_pred):
 BYTES_PER_PIXEL = 0.5     # measured size of a quality-97 cache jpg (with margin): used for the disk-space check
 
 
-def cache_dir(hw):
-    return PATH + sep + 'Data_cache_{}x{}'.format(*hw) + sep
+def cache_dir(src):
+    src = as_source(src)
+    return PATH + sep + 'Data_cache_{}x{}{}'.format(src[0], src[1], '_nobg' if src[2] else '') + sep
 
 
 def seed_everything(seed):
@@ -420,26 +749,33 @@ def seed_everything(seed):
 # Decoding a 4000x2672 jpg costs ~50 ms, almost all of the time per image. Each image is
 # therefore shrunk ONCE and saved; the data loader then reads the small copies.
 
+def write_cache_image(dst, img_rgb):
+    tmp = dst[:-4] + '.tmp{}.jpg'.format(os.getpid())
+    ok = cv2.imwrite(tmp, cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])  # the one and only jpg encode
+    if not ok or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+        raise IOError('Could not write {} (disk full?)'.format(tmp))
+    os.replace(tmp, dst)            # atomic: an interrupted run never leaves half a file
+
+
 class CacheBuilder(data.Dataset):
-    def __init__(self, ids, hw):
+    def __init__(self, ids, src):
         self.ids = ids
-        self.hw = hw
+        self.hw = as_source(src)
 
     def __len__(self):
         return len(self.ids)
 
     def __getitem__(self, index):
-        dst = cache_dir(self.hw) + self.ids[index]
-        img = cv2.cvtColor(load_images(DATA_DIR + self.ids[index], [self.hw], jpeg=False)[0], cv2.COLOR_RGB2BGR)
-        tmp = dst[:-4] + '.tmp{}.jpg'.format(os.getpid())
-        ok = cv2.imwrite(tmp, img, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])   # the one and only jpg encode
-        if not ok or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
-            raise IOError('Could not write {} (disk full?)'.format(tmp))
-        os.replace(tmp, dst)            # atomic: an interrupted run never leaves half a file
-        return 0
+        img = load_images(DATA_DIR + self.ids[index], [self.hw], jpeg=False)[0]
+        if self.hw[2]:
+            # background removal: the image goes back to the main process, which cuts out the leaf on the GPU
+            return torch.from_numpy(img).permute(2, 0, 1).contiguous(), index
+        write_cache_image(cache_dir(self.hw) + self.ids[index], img)
+        return torch.zeros(1, dtype=torch.uint8), index
 
 
 def build_cache(ids, hw):
+    hw = as_source(hw)
     os.makedirs(cache_dir(hw), exist_ok=True)
     missing = [i for i in ids if not os.path.exists(cache_dir(hw) + i)]
     if len(missing) == 0:
@@ -450,22 +786,39 @@ def build_cache(ids, hw):
         sys.exit('STOP: the {}x{} image cache needs about {:.1f} GB but only {:.1f} GB is free on this disk.\n'
                  '  Free some space (e.g. delete a Data_cache_* folder that is no longer used) and run again.'.format(
                      hw[0], hw[1], need / 2 ** 30, free / 2 ** 30))
-    print('Caching {} resized images in {} (one-off, about {:.1f} GB)'.format(len(missing), cache_dir(hw), need / 2 ** 30))
-    loader = data.DataLoader(CacheBuilder(missing, hw), batch_size=32, num_workers=NUM_WORKERS)
-    for _ in tqdm(loader, desc='Cache'):
-        pass
+    print('Caching {} resized images in {} (one-off, about {:.1f} GB){}'.format(
+        len(missing), cache_dir(hw), need / 2 ** 30, ', background removed on the {}'.format(device) if hw[2] else ''))
+    if hw[2]:
+        load_u2net()                    # download (once) and load the background-removal network
+    loader = data.DataLoader(CacheBuilder(missing, hw), batch_size=16, num_workers=NUM_WORKERS)
+    for x, idx in tqdm(loader, desc='Cache'):
+        if hw[2]:
+            y = remove_background_batch(x.to(device)).permute(0, 2, 3, 1).cpu().numpy()
+            for img, i in zip(y, idx.tolist()):
+                write_cache_image(cache_dir(hw) + missing[i], np.ascontiguousarray(img))
+    if hw[2]:
+        _BG.pop('net', None)            # free the GPU memory of the background network before training
+        if device != 'cpu':
+            torch.cuda.empty_cache()
 
 
 class TrainAugment:
     '''Training-only augmentation on an RGB uint8 image (H, W, 3), all in OpenCV (fast):
        geometry in ONE warp  - zoom-in crop, rotation, aspect jitter, horizontal / vertical flip,
                                with mirrored borders so no black corners appear;
-       colour                - brightness, contrast, saturation and a small hue shift.'''
+       colour                - brightness, contrast, saturation and a small hue shift;
+       extra (each with its own probability, see the --gray/--blur/--noise/--jpeg_aug options):
+         grayscale           - a grey copy of the image (same label): more training variety;
+         blur                - Gaussian blur, like an out-of-focus photo;
+         noise               - Gaussian sensor noise;
+         jpeg                - re-compression at quality 40-90.'''
     def __init__(self, out_hw, area=(0.5, 1.0), rotate=30, aspect=0.15,
-                 brightness=0.25, contrast=0.25, saturation=0.25, hue=0.02):
+                 brightness=0.25, contrast=0.25, saturation=0.25, hue=0.02,
+                 gray=0.0, blur=0.0, noise=0.0, jpeg=0.0):
         self.out_hw = out_hw
         self.area, self.rotate, self.aspect = area, rotate, aspect
         self.brightness, self.contrast, self.saturation, self.hue = brightness, contrast, saturation, hue
+        self.gray, self.blur, self.noise, self.jpeg = gray, blur, noise, jpeg
 
     def __call__(self, img):
         H, W = img.shape[:2]
@@ -500,6 +853,18 @@ class TrainAugment:
             shift = int(round(random.uniform(-self.hue, self.hue) * 180))
             hsv[..., 0] = ((hsv[..., 0].astype(np.int16) + shift) % 180).astype(np.uint8)
             img = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+        # ---- extra augmentation
+        if random.random() < self.blur:
+            s = random.uniform(0.5, 1.5) * max(h, w) / 960.0
+            img = cv2.GaussianBlur(img, (0, 0), sigmaX=s)
+        if random.random() < self.noise:
+            n = np.random.normal(0.0, random.uniform(2.0, 8.0), img.shape)
+            img = np.clip(img.astype(np.float32) + n, 0, 255).astype(np.uint8)
+        if random.random() < self.jpeg:
+            q = random.randint(40, 90)
+            img = cv2.imdecode(cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, q])[1], cv2.IMREAD_UNCHANGED)
+        if random.random() < self.gray:
+            img = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
         return img
 
 
@@ -509,16 +874,16 @@ class Dataset(data.Dataset):
     Holds its own ids / targets (instead of global DataFrames) so that it works in loader workers.
     Returns ([image for each cache size in hws], target).
     '''
-    def __init__(self, list_IDs, targets, type_data, hws, train_hw=None):
+    def __init__(self, list_IDs, targets, type_data, hws, train_hw=None, aug=None):
         #Initialization'
         self.type_data = type_data
         self.list_IDs = list(list_IDs)          # image file names
         self.targets = np.asarray(targets, dtype=np.float32)
-        self.hws = [tuple(hw) for hw in hws]
+        self.hws = [as_source(hw) for hw in hws]
         self.aug = None
         if type_data == 'train':
             # Augmentation only for train (leaves have no canonical orientation or scale)
-            self.aug = TrainAugment(train_hw)
+            self.aug = TrainAugment(train_hw, **(aug or {}))
 
     def __len__(self):
         #Denotes the total number of samples'
@@ -547,7 +912,7 @@ class Dataset(data.Dataset):
         return xs, y
 
 
-def read_data(ids, targets, type_data, batch_size, hws, train_hw=None):
+def read_data(ids, targets, type_data, batch_size, hws, train_hw=None, aug=None):
     # ---------------------- Parameters for the data loader --------------------------------
     is_train = type_data == 'train'
     params = {'batch_size': batch_size,
@@ -556,7 +921,7 @@ def read_data(ids, targets, type_data, batch_size, hws, train_hw=None):
               'num_workers': NUM_WORKERS,
               'pin_memory': device != 'cpu',
               'persistent_workers': NUM_WORKERS > 0}
-    dset = Dataset(ids, targets, type_data, hws, train_hw)
+    dset = Dataset(ids, targets, type_data, hws, train_hw, aug)
     return data.DataLoader(dset, **params)
 
 
@@ -571,16 +936,23 @@ def param_groups(model, cfg):
     (earlier stages of a pretrained backbone learn more slowly than the new head).'''
     net = model.net
     layer_of, n_layers = {}, 0
-    if cfg['llrd'] < 1 and isinstance(getattr(net, 'features', None), nn.Sequential):
-        blocks = list(net.features.children())
+    blocks = []
+    if isinstance(getattr(net, 'features', None), nn.Sequential):      # convnext / efficientnet / swin
+        blocks = [list(b.parameters()) for b in net.features.children()]
+    elif isinstance(net, ViT):                                         # patch embedding, then the 12 encoder blocks
+        v = net.vit
+        blocks = [list(v.conv_proj.parameters()) + [v.class_token, v.encoder.pos_embedding]]
+        blocks += [list(b.parameters()) for b in v.encoder.layers.children()]
+    if cfg['llrd'] < 1 and blocks:
         n_layers = len(blocks)
         for i, b in enumerate(blocks):
-            for p in b.parameters():
+            for p in b:
                 layer_of[id(p)] = i
+    no_decay = ('layer_scale', 'pos_embedding', 'class_token', 'relative_position', 'logit_scale', 'cpb_mlp')
     groups = {}
     for name, p in model.named_parameters():
         scale = cfg['llrd'] ** (n_layers - 1 - layer_of[id(p)]) if id(p) in layer_of else 1.0
-        decay = cfg['wd'] if (p.ndim > 1 and 'layer_scale' not in name) else 0.0
+        decay = cfg['wd'] if (p.ndim > 1 and not any(k in name for k in no_decay)) else 0.0
         groups.setdefault((scale, decay), []).append(p)
     return [dict(params=ps, lr=cfg['lr'] * s, weight_decay=d) for (s, d), ps in groups.items()]
 
@@ -592,11 +964,15 @@ def head_layer(net, arch):
         return net.fc
     if arch == 'densenet121':
         return net.classifier
+    if arch == 'vit_b_16':
+        return net.vit.heads.head
+    if arch.startswith('swin'):
+        return net.head
     return net.classifier[-1]
 
 
 def model_definition(arch, cfg, pos_weight, prior, steps_per_epoch, n_epoch, pretrained):
-    model = Net(arch, OUTPUTS_a, cfg['hw'], cfg['cache'], pretrained=pretrained)
+    model = Net(arch, OUTPUTS_a, cfg['hw'], cfg['cache'], pretrained=pretrained, bg=cfg['bg'])
     # Start the new output layer at the class frequencies (sigmoid(bias) = share of positives),
     # so the first updates refine features instead of first learning that most labels are 0.
     with torch.no_grad():
@@ -685,6 +1061,19 @@ def cutmix(x, y, alpha=1.0):
     return x, lam * y + (1 - lam) * y[perm]
 
 
+def mixup(x, y, alpha=0.4):
+    '''MixUp (Zhang et al. 2018, arXiv:1710.09412): each image is blended with another image of the
+    batch and the targets are blended in the same proportion. x: uint8 batch (N, 3, H, W).'''
+    n = x.shape[0]
+    if n < 2:
+        return x, y
+    lam = float(np.random.beta(alpha, alpha))
+    lam = max(lam, 1 - lam)                              # the original image stays the larger part
+    perm = torch.randperm(n, device=x.device)
+    x = lam * x.float() + (1 - lam) * x[perm].float()    # Net.forward accepts float 0..255 input
+    return x, lam * y + (1 - lam) * y[perm]
+
+
 def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
     '''Train one ensemble member on the training folds, keep the epoch that is best on its
     validation fold, and store that fold's predictions for weight / threshold tuning.'''
@@ -693,18 +1082,21 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
     ids, Y = xdf_dset['id'].values, Y_train
     # Training targets: the labels, or (with --soft_labels) labels blended with the out-of-fold
     # predictions of the earlier models. Validation always uses the original labels.
-    train_ds = read_data(ids[tr_idx], Y_soft[tr_idx], 'train', cfg['bs'], [cfg['cache']], cfg['hw'])
-    val_ds = read_data(ids[va_idx], Y[va_idx], 'val', cfg['bs'] * 2, [cfg['cache']])
+    src = as_source(tuple(cfg['cache']) + (cfg['bg'],))
+    aug = dict(area=(args.min_area, 1.0), gray=args.gray, blur=args.blur, noise=args.noise, jpeg=args.jpeg_aug)
+    train_ds = read_data(ids[tr_idx], Y_soft[tr_idx], 'train', cfg['bs'], [src], cfg['hw'], aug)
+    val_ds = read_data(ids[va_idx], Y[va_idx], 'val', cfg['bs'] * 2, [src])
 
     pos = Y[tr_idx].sum(0)
     pos_weight = ((len(tr_idx) - pos) / np.maximum(pos, 1)) ** args.pos_weight_power
     pos_weight = torch.tensor(np.clip(pos_weight, 1, 4), dtype=torch.float32, device=device)
     pretrained = arch != 'cnn' and not args.no_pretrained
-    print('Model {} | arch {}{} | fold {} | train {} val {} | {}x{} | batch {} | lr {} | pos_weight {} | '
-          'soft labels {} | cutmix {} (off for the last {} epochs)'.format(
+    print('Model {} | arch {}{} | fold {} | train {} val {} | {}x{}{} | batch {} | lr {} | pos_weight {} | '
+          'soft labels {} | cutmix {} mixup {} (off for the last {} epochs) | crop area {}-1 gray {} blur {} noise {} jpeg {}'.format(
         number, arch, ' (ImageNet pretrained)' if pretrained else ' (from scratch)', fold, len(tr_idx), len(va_idx),
-        cfg['hw'][0], cfg['hw'][1], cfg['bs'], cfg['lr'], np.round(pos_weight.cpu().numpy(), 2),
-        args.soft_labels, args.cutmix, args.cutmix_off))
+        cfg['hw'][0], cfg['hw'][1], ' background removed' if cfg['bg'] else '', cfg['bs'], cfg['lr'],
+        np.round(pos_weight.cpu().numpy(), 2), args.soft_labels, args.cutmix, args.mixup, args.cutmix_off,
+        args.min_area, args.gray, args.blur, args.noise, args.jpeg_aug))
 
     model, optimizer, criterion, scheduler = model_definition(arch, cfg, pos_weight, pos / len(tr_idx),
                                                               len(train_ds), n_epoch, pretrained)
@@ -722,15 +1114,19 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
         t0 = time.time()
         train_loss, steps_train = 0, 0
         model.train()
-        use_cutmix = args.cutmix > 0 and epoch < n_epoch - args.cutmix_off
+        use_cutmix = (args.cutmix > 0 or args.mixup > 0) and epoch < n_epoch - args.cutmix_off
 
         with tqdm(total=len(train_ds), desc="Epoch {}".format(epoch)) as pbar:
 
             for xs, xtarget in train_ds:
 
                 xdata, xtarget = xs[0].to(device, non_blocking=True), xtarget.to(device, non_blocking=True)
-                if use_cutmix and random.random() < args.cutmix:
-                    xdata, xtarget = cutmix(xdata, xtarget)
+                if use_cutmix:
+                    r = random.random()
+                    if r < args.cutmix:
+                        xdata, xtarget = cutmix(xdata, xtarget)
+                    elif r < args.cutmix + args.mixup:
+                        xdata, xtarget = mixup(xdata, xtarget)
 
                 optimizer.zero_grad(set_to_none=True)
 
@@ -824,7 +1220,8 @@ def finalize(args):
         return
     states = {n: load_state(n) for n in numbers}
     # Models are blended in groups: same architecture AND same input size, e.g. convnext_tiny@640x960
-    arch_of = {n: '{}@{}x{}'.format(ARCHS[int(states[n]['arch_id'])], int(states[n]['img_hw'][0]), int(states[n]['img_hw'][1]))
+    arch_of = {n: '{}@{}x{}{}'.format(ARCHS[int(states[n]['arch_id'])], int(states[n]['img_hw'][0]), int(states[n]['img_hw'][1]),
+                                      '-nobg' if int(states[n]['bg_removed']) else '')
                for n in numbers}
     print('\nEnsemble members:', ['{} ({})'.format(model_file(n), arch_of[n]) for n in numbers])
 
@@ -1035,7 +1432,15 @@ if __name__ == '__main__':
     parser.add_argument("--teacher", default=None, type=str,
                         help="model numbers whose oof files are the teacher, e.g. 1,2,3,4,5 (default: every oof file not being re-trained now)")
     parser.add_argument("--cutmix", default=0.0, type=float, help="share of training batches that get CutMix (0 = off, try 0.5)")
-    parser.add_argument("--cutmix_off", default=2, type=int, help="no CutMix in the last N epochs")
+    parser.add_argument("--mixup", default=0.0, type=float, help="share of training batches that get MixUp (try 0.2; CutMix + MixUp <= 1)")
+    parser.add_argument("--cutmix_off", default=2, type=int, help="no CutMix / MixUp in the last N epochs")
+    # extra augmentation (per image, each with its own probability)
+    parser.add_argument("--gray", default=0.2, type=float, help="probability of a grayscale copy of a training image")
+    parser.add_argument("--blur", default=0.15, type=float, help="probability of Gaussian blur")
+    parser.add_argument("--noise", default=0.15, type=float, help="probability of Gaussian noise")
+    parser.add_argument("--jpeg_aug", default=0.15, type=float, help="probability of jpeg re-compression")
+    parser.add_argument("--min_area", default=0.6, type=float, help="smallest share of the image a random crop keeps")
+    parser.add_argument("--bg", action='store_true', help="remove the background (U^2-Net, on the GPU) before training and testing")
     parser.add_argument("--tta", default=0, type=int, choices=[0, 1, 2, 4],
                         help="flipped views per model at test time (0 = automatic: 4 up to 5 models, otherwise 2)")
     parser.add_argument("--pos_weight_power", default=0.0, type=float,
@@ -1049,11 +1454,16 @@ if __name__ == '__main__':
     parser.add_argument("--fp32", action='store_true', help="keep full-precision model files (twice the size)")
     parser.add_argument("--overwrite", action='store_true', help="allow replacing model files of another architecture")
     parser.add_argument("--no_pretrained", action='store_true', help="random initialisation (offline testing only)")
+    parser.add_argument("--allow_cpu", action='store_true', help="train even when no GPU is found (very slow)")
     parser.add_argument("--finalize_only", action='store_true')
     args = parser.parse_args()
 
     print('Device: {}{}'.format(device, ' (' + torch.cuda.get_device_name(0) + ')' if device != 'cpu'
                                 else '  ** NO GPU FOUND: this will be very slow **'))
+    if device == 'cpu' and not (args.allow_cpu or args.no_pretrained):
+        sys.exit('STOP: PyTorch sees no GPU (torch.cuda.is_available() is False), so training would run on the CPU.\n'
+                 '  Check `nvidia-smi` and that this Python has a CUDA build of torch: python3 -c "import torch; print(torch.version.cuda)"\n'
+                 '  (pass --allow_cpu to run on the CPU anyway)')
     if device != 'cpu':
         torch.backends.cudnn.benchmark = True
 
@@ -1084,6 +1494,11 @@ if __name__ == '__main__':
         if args.hw:
             cfg['hw'] = tuple(int(v) for v in args.hw.split(','))
             cfg['cache'] = cfg['hw']        # read images pre-shrunk to exactly the size the network sees
+        cfg['bg'] = int(args.bg)
+        if args.arch == 'vit_b_16' and (cfg['hw'][0] % VIT_PATCH or cfg['hw'][1] % VIT_PATCH):
+            sys.exit('STOP: vit_b_16 needs a height and width that are multiples of {} (e.g. --hw 448,672 or 512,768)'.format(VIT_PATCH))
+        if args.cutmix + args.mixup > 1:
+            sys.exit('STOP: --cutmix + --mixup must not exceed 1')
         n_epoch = args.epochs or cfg['epochs']
 
         folds = range(args.nfolds) if args.folds is None else [int(f) for f in args.folds.split(',')]
@@ -1136,7 +1551,7 @@ if __name__ == '__main__':
                       1 - args.soft_labels, args.soft_labels, used, int(have.sum()), len(Y_train), wrong,
                       int((np.abs(Y_soft - Y_train) > 0.1).sum())))
 
-        build_cache(list(xdf_data['id']), cfg['cache'])
+        build_cache(list(xdf_data['id']), tuple(cfg['cache']) + (cfg['bg'],))
 
         # K-fold split of the TRAIN rows, stratified on the label combination. The split depends
         # only on SEED and nfolds, so every architecture gets the same folds.
