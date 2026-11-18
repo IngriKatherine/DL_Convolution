@@ -28,6 +28,16 @@
 #                       Plant Pathology 2020 competition (soft labels against label noise).
 #     --cutmix 0.5      CutMix on half of the batches (Yun et al. 2019, arXiv:1905.04899), switched off
 #                       for the last --cutmix_off epochs so training ends on clean images.
+#
+# Day 6 additions (with AI assistance, Claude, Anthropic):
+#   * ConvNeXt V1 / V2 pre-trained on ImageNet-22k (official checkpoints of Liu et al. 2022,
+#     https://github.com/facebookresearch/ConvNeXt, and Woo et al. 2023, https://github.com/facebookresearch/ConvNeXt-V2;
+#     timm copies on the Hugging Face hub as fallback) loaded into a plain-PyTorch ConvNeXt (class ConvNeXt22k)
+#     --arch convnextv2_tiny_22k | convnextv2_base_22k | convnext_tiny_22k | convnext_small_22k | convnext_base_22k
+#   * --full: train on every train row (no validation fold) after a cross-validated run of the same model
+#   * --grad_ckpt (less GPU memory), --weights_file (local checkpoint), --use_test (only if the rules allow it)
+#   python3 train_Matthew.py --arch convnextv2_tiny_22k --hw 640,960 --first 16 --epochs 10 --soft_labels 0.3 --cutmix 0.5
+#   python3 train_Matthew.py --arch convnextv2_base_22k --hw 512,768 --first 21 --epochs 9 --soft_labels 0.3 --cutmix 0.5
 import random
 import math
 import re
@@ -88,6 +98,12 @@ CFG = {
     'vit_b_16':          dict(hw=(448, 672), cache=(448, 672), epochs=10, bs=8, lr=5e-5, wd=5e-2, llrd=0.75),
     'swin_v2_s':         dict(PRE, epochs=10, bs=8, lr=1e-4, wd=5e-2, llrd=0.8),
     'swin_v2_b':         dict(PRE, epochs=10, bs=6, lr=8e-5, wd=5e-2, llrd=0.8),
+    # Day 6: ImageNet-22k ConvNeXt V1 / V2 (official weights loaded into ConvNeXt22k, see the shared block)
+    'convnext_tiny_22k':   dict(PRE, epochs=10, bs=16, lr=1e-4, wd=5e-2, llrd=0.8),
+    'convnext_small_22k':  dict(PRE, epochs=10, bs=10, lr=8e-5, wd=5e-2, llrd=0.8),
+    'convnext_base_22k':   dict(PRE, epochs=10, bs=8,  lr=6e-5, wd=5e-2, llrd=0.8),
+    'convnextv2_tiny_22k': dict(PRE, epochs=10, bs=16, lr=1e-4, wd=5e-2, llrd=0.8),
+    'convnextv2_base_22k': dict(PRE, epochs=10, bs=8,  lr=6e-5, wd=5e-2, llrd=0.8),
 }
 
 # ======================= SHARED WITH test_Matthew.py (keep identical) =======================
@@ -99,8 +115,12 @@ NUM_WORKERS = min(8, os.cpu_count() or 1)  # g5.xlarge has 4 vCPUs -> 4 loader p
 
 # Architectures are stored in the .pt file as an index into this list: only ever APPEND to it.
 ARCHS = ['cnn', 'resnet18', 'resnet50', 'efficientnet_v2_s', 'convnext_tiny', 'convnext_small', 'densenet121',
-         'convnext_base', 'efficientnet_v2_m', 'vit_b_16', 'swin_v2_s', 'swin_v2_b']
-DROP_PATH = {'convnext_tiny': 0.1, 'convnext_small': 0.2, 'convnext_base': 0.3}   # stochastic depth
+         'convnext_base', 'efficientnet_v2_m', 'vit_b_16', 'swin_v2_s', 'swin_v2_b',
+         # Day 6: ConvNeXt V1 / V2 with ImageNet-22k pre-training (see ConvNeXt22k below)
+         'convnext_tiny_22k', 'convnext_small_22k', 'convnext_base_22k', 'convnextv2_tiny_22k', 'convnextv2_base_22k']
+DROP_PATH = {'convnext_tiny': 0.1, 'convnext_small': 0.2, 'convnext_base': 0.3,    # stochastic depth
+             'convnext_tiny_22k': 0.1, 'convnext_small_22k': 0.2, 'convnext_base_22k': 0.2,
+             'convnextv2_tiny_22k': 0.1, 'convnextv2_base_22k': 0.2}
 # (Swin-V2 keeps torchvision's own stochastic depth: 0.3 for swin_v2_s, 0.5 for swin_v2_b)
 VIT_PATCH = 16          # vit_b_16: input height and width must be multiples of 16
 
@@ -504,11 +524,196 @@ class ViT(nn.Module):
         return v.heads(x[:, 0])                             # class token -> 6 outputs
 
 
+# ---- ConvNeXt V1 / V2 with ImageNet-22k pre-training ----
+# torchvision only ships ConvNeXt weights trained on ImageNet-1k (1.3M images). The official ConvNeXt
+# (Liu et al. 2022, arXiv:2201.03545, https://github.com/facebookresearch/ConvNeXt) and ConvNeXt V2
+# (Woo et al. 2023, arXiv:2301.00808, https://github.com/facebookresearch/ConvNeXt-V2) releases include
+# models pre-trained on ImageNet-22k (14M images; V2 also FCMAE self-supervised) and fine-tuned on
+# ImageNet-1k at 384x384, which transfer better to fine-grained images such as leaf lesions.
+# The network below is written in plain PyTorch with the SAME parameter names as the official code, so
+# those checkpoints load unchanged (timm-format copies of them, e.g. from the Hugging Face hub, are
+# renamed on load). Weights are only downloaded for training; the test script reads them from the .pt.
+# name: (version, blocks per stage, channels per stage, official checkpoint, timm / Hugging Face name)
+CNX_SPECS = {
+    'convnext_tiny_22k':   (1, (3, 3, 9, 3), (96, 192, 384, 768), 'convnext/convnext_tiny_22k_1k_384.pth',
+                            'convnext_tiny.fb_in22k_ft_in1k_384'),
+    'convnext_small_22k':  (1, (3, 3, 27, 3), (96, 192, 384, 768), 'convnext/convnext_small_22k_1k_384.pth',
+                            'convnext_small.fb_in22k_ft_in1k_384'),
+    'convnext_base_22k':   (1, (3, 3, 27, 3), (128, 256, 512, 1024), 'convnext/convnext_base_22k_1k_384.pth',
+                            'convnext_base.fb_in22k_ft_in1k_384'),
+    'convnextv2_tiny_22k': (2, (3, 3, 9, 3), (96, 192, 384, 768), 'convnext/convnextv2/im22k/convnextv2_tiny_22k_384_ema.pt',
+                            'convnextv2_tiny.fcmae_ft_in22k_in1k_384'),
+    'convnextv2_base_22k': (2, (3, 3, 27, 3), (128, 256, 512, 1024), 'convnext/convnextv2/im22k/convnextv2_base_22k_384_ema.pt',
+                            'convnextv2_base.fcmae_ft_in22k_in1k_384'),
+}
+CNX_WEIGHTS_FILE = {}   # arch -> local checkpoint file (train script option --weights_file), else downloaded
+from torchvision.ops import StochasticDepth     # per-image stochastic depth (drop path)
+import torch.utils.checkpoint
+
+
+class _LayerNorm2d(nn.LayerNorm):
+    '''LayerNorm over the channels of an (N, C, H, W) tensor (the "channels_first" LayerNorm of ConvNeXt).'''
+    def forward(self, x):
+        return F.layer_norm(x.permute(0, 2, 3, 1), self.normalized_shape, self.weight, self.bias,
+                            self.eps).permute(0, 3, 1, 2)
+
+
+class _GRN(nn.Module):
+    '''Global Response Normalization (ConvNeXt V2): each channel is scaled by its spatial L2 norm relative
+    to the mean over channels. Input (N, H, W, C). The norm is taken in float32 (no fp16 overflow).'''
+    def __init__(self, dim):
+        super(_GRN, self).__init__()
+        self.gamma = nn.Parameter(torch.zeros(1, 1, 1, dim))
+        self.beta = nn.Parameter(torch.zeros(1, 1, 1, dim))
+
+    def forward(self, x):
+        gx = torch.norm(x.float(), p=2, dim=(1, 2), keepdim=True)
+        nx = gx / (gx.mean(dim=-1, keepdim=True) + 1e-6)
+        return self.gamma * (x * nx) + self.beta + x
+
+
+class _CNXBlock(nn.Module):
+    '''ConvNeXt block: 7x7 depth-wise conv -> LayerNorm -> 1x1 (4x wider) -> GELU [-> GRN in V2] -> 1x1,
+    [x layer scale in V1], stochastic depth, residual connection.'''
+    def __init__(self, dim, drop_path, version):
+        super(_CNXBlock, self).__init__()
+        self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.pwconv1 = nn.Linear(dim, 4 * dim)
+        self.act = nn.GELU()
+        self.grn = _GRN(4 * dim) if version == 2 else None
+        self.pwconv2 = nn.Linear(4 * dim, dim)
+        self.gamma = nn.Parameter(1e-6 * torch.ones(dim)) if version == 1 else None
+        self.drop_path = StochasticDepth(drop_path, 'row')
+
+    def forward(self, x):
+        y = self.dwconv(x).permute(0, 2, 3, 1)          # (N, H, W, C)
+        y = self.act(self.pwconv1(self.norm(y)))
+        if self.grn is not None:
+            y = self.grn(y)
+        y = self.pwconv2(y)
+        if self.gamma is not None:
+            y = self.gamma * y
+        return x + self.drop_path(y.permute(0, 3, 1, 2))
+
+
+class ConvNeXt22k(nn.Module):
+    '''ConvNeXt V1 / V2 (official layout and parameter names): stem (4x4 stride-4 conv + LayerNorm), then
+    4 stages of blocks with a LayerNorm + 2x2 stride-2 conv between them, global average pool, LayerNorm,
+    linear head (6 outputs here). Works at any input size.'''
+    def __init__(self, arch, outputs, drop_path=0.0):
+        super(ConvNeXt22k, self).__init__()
+        version, depths, dims = CNX_SPECS[arch][:3]
+        self.downsample_layers = nn.ModuleList(
+            [nn.Sequential(nn.Conv2d(3, dims[0], kernel_size=4, stride=4), _LayerNorm2d(dims[0], eps=1e-6))] +
+            [nn.Sequential(_LayerNorm2d(dims[i], eps=1e-6), nn.Conv2d(dims[i], dims[i + 1], kernel_size=2, stride=2))
+             for i in range(3)])
+        rates = torch.linspace(0, drop_path, sum(depths)).tolist()   # stochastic depth grows with depth
+        self.stages, k = nn.ModuleList(), 0
+        for i in range(4):
+            self.stages.append(nn.Sequential(*[_CNXBlock(dims[i], rates[k + j], version) for j in range(depths[i])]))
+            k += depths[i]
+        self.norm = nn.LayerNorm(dims[-1], eps=1e-6)
+        self.head = nn.Linear(dims[-1], outputs)
+        self.grad_ckpt = False          # training option: recompute block activations (less GPU memory)
+
+    def forward(self, x):
+        for down, stage in zip(self.downsample_layers, self.stages):
+            x = down(x)
+            if self.grad_ckpt and self.training:
+                for blk in stage:
+                    x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
+            else:
+                x = stage(x)
+        return self.head(self.norm(x.mean((-2, -1))))
+
+
+def _cnx_official_names(sd):
+    '''Checkpoint state_dict (official or timm layout) -> official parameter names, without the
+    1000-class ImageNet head.'''
+    for key in ('model', 'state_dict', 'model_ema'):
+        if key in sd and isinstance(sd[key], dict):
+            sd = sd[key]
+            break
+    sd = {(k[7:] if k.startswith('module.') else k): v for k, v in sd.items()}
+    timm_layout = 'stem.0.weight' in sd or 'head.fc.weight' in sd
+    out = {}
+    for k, v in sd.items():
+        if timm_layout:                                              # timm layout -> official layout
+            k = k.replace('stem.', 'downsample_layers.0.')
+            k = re.sub(r'stages\.(\d+)\.downsample\.(\d+)\.', r'downsample_layers.\1.\2.', k)
+            k = re.sub(r'stages\.(\d+)\.blocks\.(\d+)\.', r'stages.\1.\2.', k)
+            k = k.replace('conv_dw', 'dwconv').replace('mlp.fc1', 'pwconv1').replace('mlp.fc2', 'pwconv2')
+            if 'mlp.grn' in k:
+                k = k.replace('mlp.grn.weight', 'grn.gamma').replace('mlp.grn.bias', 'grn.beta')
+                v = v.reshape(1, 1, 1, -1)
+            k = k.replace('head.norm.', 'norm.').replace('head.fc.', 'head.')
+        if k.startswith('head.'):
+            continue
+        out[k] = v
+    return out
+
+
+def load_convnext22k_weights(net, arch):
+    '''Copies the ImageNet-22k checkpoint of `arch` into `net` (every tensor except the head is checked).
+    Source: the file given with --weights_file, else the official release (dl.fbaipublicfiles.com), else
+    the timm copy on the Hugging Face hub. Downloads are kept in the torch hub folder.'''
+    file = CNX_WEIGHTS_FILE.get(arch)
+    if not file:
+        folder = os.path.join(torch.hub.get_dir(), 'checkpoints')
+        os.makedirs(folder, exist_ok=True)
+        official, timm_name = CNX_SPECS[arch][3], CNX_SPECS[arch][4]
+        hf = 'https://huggingface.co/timm/{}/resolve/main/'.format(timm_name)
+        urls = [('https://dl.fbaipublicfiles.com/' + official, os.path.join(folder, os.path.basename(official))),
+                (hf + 'pytorch_model.bin', os.path.join(folder, timm_name + '.bin')),
+                (hf + 'model.safetensors', os.path.join(folder, timm_name + '.safetensors'))]
+        errors = []
+        for url, dst in urls:
+            if os.path.exists(dst):
+                file = dst
+                break
+            try:
+                print('Downloading the ImageNet-22k weights of {} from {}'.format(arch, url))
+                torch.hub.download_url_to_file(url, dst + '.part', progress=True)
+                os.replace(dst + '.part', dst)
+                file = dst
+                break
+            except Exception as e:                                   # try the next source
+                errors.append('{}: {}'.format(url, e))
+        if not file:
+            raise IOError('Could not download the weights of {}:\n  {}\n  Download one of these files by hand and '
+                          'pass it with --weights_file.'.format(arch, '\n  '.join(errors)))
+    if file.endswith('.safetensors'):
+        from safetensors.torch import load_file      # pip install safetensors (only needed for this source)
+        sd = load_file(file)
+    else:
+        try:
+            sd = torch.load(file, map_location='cpu', weights_only=True)
+        except TypeError:                   # torch < 1.13 has no weights_only
+            sd = torch.load(file, map_location='cpu')
+        except Exception:                   # older checkpoints may pickle extra objects next to the weights
+            sd = torch.load(file, map_location='cpu', weights_only=False)
+    sd = _cnx_official_names(sd)
+    own = net.state_dict()
+    bad = [k for k, v in sd.items() if k not in own or tuple(own[k].shape) != tuple(v.shape)]
+    missing = [k for k in own if k not in sd and not k.startswith('head.')]
+    if bad or missing:
+        raise RuntimeError('{} does not match {}: unexpected/mis-shaped {} ..., missing {} ...'.format(
+            file, arch, bad[:5], missing[:5]))
+    net.load_state_dict(sd, strict=False)
+    print('Loaded ImageNet-22k weights for {} from {} ({} tensors)'.format(arch, file, len(sd)))
+
+
 def build_backbone(arch, outputs, pretrained, img_hw=None):
     if arch == 'cnn':
         return CNN(outputs)
     if arch == 'vit_b_16':
         return ViT(outputs, img_hw, pretrained)
+    if arch in CNX_SPECS:
+        net = ConvNeXt22k(arch, outputs, DROP_PATH.get(arch, 0.0))
+        if pretrained:
+            load_convnext22k_weights(net, arch)
+        return net
     fn = getattr(models, arch)
     kwargs = {'stochastic_depth_prob': DROP_PATH[arch]} if arch in DROP_PATH else {}
     try:                                     # torchvision >= 0.13
@@ -939,6 +1144,9 @@ def param_groups(model, cfg):
     blocks = []
     if isinstance(getattr(net, 'features', None), nn.Sequential):      # convnext / efficientnet / swin
         blocks = [list(b.parameters()) for b in net.features.children()]
+    elif isinstance(net, ConvNeXt22k):                                 # stem, stage 1, down, stage 2, ... stage 4
+        for down, stage in zip(net.downsample_layers, net.stages):
+            blocks += [list(down.parameters()), list(stage.parameters())]
     elif isinstance(net, ViT):                                         # patch embedding, then the 12 encoder blocks
         v = net.vit
         blocks = [list(v.conv_proj.parameters()) + [v.class_token, v.encoder.pos_embedding]]
@@ -948,7 +1156,7 @@ def param_groups(model, cfg):
         for i, b in enumerate(blocks):
             for p in b:
                 layer_of[id(p)] = i
-    no_decay = ('layer_scale', 'pos_embedding', 'class_token', 'relative_position', 'logit_scale', 'cpb_mlp')
+    no_decay = ('layer_scale', 'pos_embedding', 'class_token', 'relative_position', 'logit_scale', 'cpb_mlp', 'grn')
     groups = {}
     for name, p in model.named_parameters():
         scale = cfg['llrd'] ** (n_layers - 1 - layer_of[id(p)]) if id(p) in layer_of else 1.0
@@ -966,7 +1174,7 @@ def head_layer(net, arch):
         return net.classifier
     if arch == 'vit_b_16':
         return net.vit.heads.head
-    if arch.startswith('swin'):
+    if arch.startswith('swin') or arch in CNX_SPECS:
         return net.head
     return net.classifier[-1]
 
@@ -1076,30 +1284,44 @@ def mixup(x, y, alpha=0.4):
 
 def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
     '''Train one ensemble member on the training folds, keep the epoch that is best on its
-    validation fold, and store that fold's predictions for weight / threshold tuning.'''
+    validation fold, and store that fold's predictions for weight / threshold tuning.
+    va_idx=None (--full): train on ALL train rows for n_epoch epochs and keep the final weights
+    (no validation fold, so no out-of-fold file).'''
     seed_everything(SEED + number)
 
     ids, Y = xdf_dset['id'].values, Y_train
+    full = va_idx is None
     # Training targets: the labels, or (with --soft_labels) labels blended with the out-of-fold
     # predictions of the earlier models. Validation always uses the original labels.
     src = as_source(tuple(cfg['cache']) + (cfg['bg'],))
     aug = dict(area=(args.min_area, 1.0), gray=args.gray, blur=args.blur, noise=args.noise, jpeg=args.jpeg_aug)
-    train_ds = read_data(ids[tr_idx], Y_soft[tr_idx], 'train', cfg['bs'], [src], cfg['hw'], aug)
-    val_ds = read_data(ids[va_idx], Y[va_idx], 'val', cfg['bs'] * 2, [src])
+    tr_ids, tr_y, tr_hard = ids[tr_idx], Y_soft[tr_idx], Y[tr_idx]
+    if args.use_test:
+        # --use_test: the labelled rows of the "test" split are added to every training set (never to a
+        # validation fold, so the out-of-fold scores stay honest). Check that the exam rules allow it.
+        tr_ids = np.concatenate([tr_ids, xdf_dset_test['id'].values])
+        tr_y = np.concatenate([tr_y, Y_test_all])
+        tr_hard = np.concatenate([tr_hard, Y_test_all])
+    train_ds = read_data(tr_ids, tr_y, 'train', cfg['bs'], [src], cfg['hw'], aug)
+    val_ds = None if full else read_data(ids[va_idx], Y[va_idx], 'val', cfg['bs'] * 2, [src])
+    if full and os.path.exists('oof_{}{}.npz'.format(NICKNAME, number)):
+        os.remove('oof_{}{}.npz'.format(NICKNAME, number))      # a stale file would mislead --finalize_only
 
-    pos = Y[tr_idx].sum(0)
-    pos_weight = ((len(tr_idx) - pos) / np.maximum(pos, 1)) ** args.pos_weight_power
+    pos = tr_hard.sum(0)
+    pos_weight = ((len(tr_hard) - pos) / np.maximum(pos, 1)) ** args.pos_weight_power
     pos_weight = torch.tensor(np.clip(pos_weight, 1, 4), dtype=torch.float32, device=device)
     pretrained = arch != 'cnn' and not args.no_pretrained
     print('Model {} | arch {}{} | fold {} | train {} val {} | {}x{}{} | batch {} | lr {} | pos_weight {} | '
           'soft labels {} | cutmix {} mixup {} (off for the last {} epochs) | crop area {}-1 gray {} blur {} noise {} jpeg {}'.format(
-        number, arch, ' (ImageNet pretrained)' if pretrained else ' (from scratch)', fold, len(tr_idx), len(va_idx),
-        cfg['hw'][0], cfg['hw'][1], ' background removed' if cfg['bg'] else '', cfg['bs'], cfg['lr'],
+        number, arch, ' (ImageNet pretrained)' if pretrained else ' (from scratch)', fold, len(tr_ids),
+        0 if full else len(va_idx), cfg['hw'][0], cfg['hw'][1], ' background removed' if cfg['bg'] else '', cfg['bs'], cfg['lr'],
         np.round(pos_weight.cpu().numpy(), 2), args.soft_labels, args.cutmix, args.mixup, args.cutmix_off,
         args.min_area, args.gray, args.blur, args.noise, args.jpeg_aug))
 
-    model, optimizer, criterion, scheduler = model_definition(arch, cfg, pos_weight, pos / len(tr_idx),
+    model, optimizer, criterion, scheduler = model_definition(arch, cfg, pos_weight, pos / len(tr_hard),
                                                               len(train_ds), n_epoch, pretrained)
+    if args.grad_ckpt and isinstance(model.net, ConvNeXt22k):
+        model.net.grad_ckpt = True          # recompute activations in the backward pass: about half the memory
     ema = copy.deepcopy(model).eval()
     for p in ema.parameters():
         p.requires_grad_(False)
@@ -1153,6 +1375,21 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
 
                 pbar.update(1)
                 pbar.set_postfix_str("Train Loss: {:.5f}".format(train_loss / steps_train))
+
+        if full:
+            # no validation fold: report the training loss and keep the latest averaged (EMA) weights
+            print("Epoch {}: Train loss {:.5f}{} (full training set, no validation) - {:.0f}s".format(
+                epoch, train_loss / max(steps_train, 1), ' (cutmix)' if use_cutmix else '', time.time() - t0))
+            if epoch == 0 and RUN_INFO['folds_left'] > 0 and not RUN_INFO['printed']:
+                RUN_INFO['printed'] = True
+                ep_min = (time.time() - t0) / 60
+                mem = ' Peak GPU memory {:.1f} GB.'.format(torch.cuda.max_memory_allocated() / 2 ** 30) if device != 'cpu' else ''
+                print('TIMING: {:.1f} min per epoch -> about {:.0f} min per model, {:.1f} h for the {} model(s) of this run.{}'.format(
+                    ep_min, ep_min * n_epoch, ep_min * n_epoch * RUN_INFO['folds_left'] / 60, RUN_INFO['folds_left'], mem))
+            if SAVE_MODEL:
+                torch.save(ema.state_dict(), model_file(number))
+            met_val_best = -train_loss / max(steps_train, 1)
+            continue
 
         ## Validation on the held-out fold, with the averaged (EMA) weights
         val_probs = predict_probs([ema], val_ds, tta=False, desc="Valid {}".format(epoch), amp=True)
@@ -1229,33 +1466,52 @@ def finalize(args):
     archs = sorted(set(arch_of.values()))
     psum = {a: np.zeros_like(Y_train) for a in archs}
     pcnt = {a: np.zeros(len(Y_train)) for a in archs}
-    all_oof = True
+    no_oof = []
     for n in numbers:
         f = 'oof_{}{}.npz'.format(NICKNAME, n)
         if not os.path.exists(f):
-            print('WARNING: {} is missing'.format(f))
-            all_oof = False
+            no_oof.append(n)            # e.g. a --full model (trained on every train row): nothing held out
             continue
         z = np.load(f)
         psum[arch_of[n]][z['idx']] += z['probs']
         pcnt[arch_of[n]][z['idx']] += 1
+    if no_oof:
+        print('No out-of-fold file for: {} (normal for --full models; they share the weight of their group)'.format(
+            ', '.join(model_file(n) for n in no_oof)))
 
     count = {a: sum(1 for n in numbers if arch_of[n] == a) for a in archs}
     arch_w = {a: count[a] / len(numbers) for a in archs}            # default: every model equal
     thresholds = states[numbers[0]]['thresholds'].numpy().astype(np.float32)   # default: keep stored
-    have = np.all([pcnt[a] > 0 for a in archs], axis=0)
-    if all_oof and have.sum() > 0:
+    # Groups with out-of-fold predictions are weighted on them. A group without any (only --full models
+    # of an architecture/size never cross-validated) gets an equal share 1/(number of groups).
+    scored = [a for a in archs if pcnt[a].sum() > 0]
+    unscored = [a for a in archs if a not in scored]
+    have = np.all([pcnt[a] > 0 for a in scored], axis=0) if scored else np.zeros(len(Y_train), bool)
+    if have.sum() > 0:
         y = Y_train[have]
-        oof = {a: psum[a][have] / pcnt[a][have, None] for a in archs}
+        oof = {a: psum[a][have] / pcnt[a][have, None] for a in scored}
         print('Out-of-fold scores on {} train images:'.format(int(have.sum())))
-        for a in archs:
+        for a in scored:
             print('  {:26s} {} model(s): BCE {:.5f}  wrong labels@0.5 {:.5f}  f1_micro@0.5 {:.5f}'.format(
                 a, count[a], bce_np(y, oof[a]), float(((oof[a] >= 0.5) != (y > 0.5)).mean()), f1_micro_np(y, oof[a] >= 0.5)))
-        if len(archs) > 1 and not args.equal_weights:
-            w = blend_weights([oof[a] for a in archs], y)
-            arch_w = dict(zip(archs, [float(v) for v in w]))
-            print('  ensemble weights per group: ' + '  '.join('{} {:.2f}'.format(a, arch_w[a]) for a in archs))
-        blend = sum(arch_w[a] * oof[a] for a in archs)
+        w_scored = np.full(len(scored), 1.0 / len(scored))
+        if len(scored) > 1 and not args.equal_weights:
+            w_scored = blend_weights([oof[a] for a in scored], y)
+        share = len(unscored) / len(archs)
+        arch_w = {a: float(wi) * (1 - share) for a, wi in zip(scored, w_scored)}
+        arch_w.update({a: 1.0 / len(archs) for a in unscored})
+        if unscored:
+            print('  WARNING: no out-of-fold predictions for {}: equal share {:.2f} each'.format(unscored, 1.0 / len(archs)))
+        print('  ensemble weights per group: ' + '  '.join('{} {:.2f}'.format(a, arch_w[a]) for a in archs))
+        blend = sum(arch_w[a] * oof[a] for a in scored) / max(sum(arch_w[a] for a in scored), 1e-9)
+        if len(scored) > 2:
+            # what each group adds: out-of-fold f1_micro of the blend without it (weights re-normalised)
+            for a in scored:
+                rest = [b for b in scored if b != a and arch_w[b] > 0]
+                if rest and arch_w[a] > 0:
+                    b_wo = sum(arch_w[b] * oof[b] for b in rest) / sum(arch_w[b] for b in rest)
+                    print('    without {:26s}: f1_micro@0.5 {:.5f} (with: {:.5f})'.format(
+                        a, f1_micro_np(y, b_wo >= 0.5), f1_micro_np(y, blend >= 0.5)))
         half = np.full(OUTPUTS_a, 0.5, dtype=np.float32)
         tuned, _ = tune_thresholds(y, blend, 'acc' if args.threshold_metric == 'fixed' else args.threshold_metric)
         thresholds = half if args.threshold_metric == 'fixed' else tuned
@@ -1325,6 +1581,9 @@ def finalize(args):
     for met, dat in test_metrics.items():
         xstrres = xstrres + ' Test ' + met + ' {:.5f}'.format(dat)
     print(xstrres)
+    if args.use_test:
+        print('NOTE: --use_test was given, so (some) models trained on the test split: the test scores above are '
+              'optimistic. Judge the ensemble by its out-of-fold scores.')
 
     xdf_dset_results = xdf_dset_test.copy()
 
@@ -1456,7 +1715,22 @@ if __name__ == '__main__':
     parser.add_argument("--no_pretrained", action='store_true', help="random initialisation (offline testing only)")
     parser.add_argument("--allow_cpu", action='store_true', help="train even when no GPU is found (very slow)")
     parser.add_argument("--finalize_only", action='store_true')
+    # Day 6 options
+    parser.add_argument("--full", action='store_true',
+                        help="train on ALL train rows (no validation fold) for --epochs epochs; --seeds models are saved "
+                             "as model_<NICKNAME><first>.pt, <first+1>, ... (no oof file: run the same --arch/--hw with "
+                             "folds first so the group has out-of-fold predictions for its ensemble weight)")
+    parser.add_argument("--seeds", default=1, type=int, help="with --full: number of models (different random seeds)")
+    parser.add_argument("--use_test", action='store_true',
+                        help="ALSO train on the labelled rows of the 'test' split (never used for validation). "
+                             "Only if the exam rules allow it: ask the instructor first")
+    parser.add_argument("--grad_ckpt", action='store_true',
+                        help="ConvNeXt-22k models: gradient checkpointing (about half the GPU memory, ~25%% slower)")
+    parser.add_argument("--weights_file", default=None, type=str,
+                        help="ConvNeXt-22k models: local copy of the pretrained checkpoint instead of downloading it")
     args = parser.parse_args()
+    if args.weights_file:
+        CNX_WEIGHTS_FILE[args.arch] = args.weights_file
 
     print('Device: {}{}'.format(device, ' (' + torch.cuda.get_device_name(0) + ')' if device != 'cpu'
                                 else '  ** NO GPU FOUND: this will be very slow **'))
@@ -1484,6 +1758,10 @@ if __name__ == '__main__':
 
     OUTPUTS_a = len(class_names)
     Y_train = np.array([[int(e) for e in s.split(",")] for s in xdf_dset['target_class']], dtype=np.float32)
+    Y_test_all = np.array([[int(e) for e in s.split(",")] for s in xdf_dset_test['target_class']], dtype=np.float32)
+    if args.use_test:
+        print('*** --use_test: the {} labelled test-split images are ADDED TO TRAINING. Make sure the exam rules allow '
+              'this. ***'.format(len(Y_test_all)))
 
     if not args.finalize_only:
         cfg = dict(CFG[args.arch])
@@ -1501,8 +1779,15 @@ if __name__ == '__main__':
             sys.exit('STOP: --cutmix + --mixup must not exceed 1')
         n_epoch = args.epochs or cfg['epochs']
 
-        folds = range(args.nfolds) if args.folds is None else [int(f) for f in args.folds.split(',')]
-        number_of = {fold: (args.first + fold if args.first > 0 else 0) for fold in folds}
+        if args.full:
+            # one job per seed, each on every train row: fold label 'full', no validation indices
+            folds = ['full{}'.format(s) for s in range(args.seeds)]
+            number_of = {f: (args.first + s if args.first > 0 else 0) for s, f in enumerate(folds)}
+            if args.first == 0 and args.seeds > 1:
+                sys.exit('STOP: --full with --seeds > 1 needs --first N (N >= 1)')
+        else:
+            folds = range(args.nfolds) if args.folds is None else [int(f) for f in args.folds.split(',')]
+            number_of = {fold: (args.first + fold if args.first > 0 else 0) for fold in folds}
 
         # Never silently replace the models of an earlier submission
         for fold, number in number_of.items():
@@ -1566,7 +1851,10 @@ if __name__ == '__main__':
         scores = {}
         RUN_INFO['folds_left'] = len(list(folds))
         for fold in folds:
-            tr_idx, va_idx = splits[fold]
+            if args.full:
+                tr_idx, va_idx = np.arange(len(Y_train)), None
+            else:
+                tr_idx, va_idx = splits[fold]
             number = number_of[fold]
             while True:
                 out_of_memory = False
@@ -1581,8 +1869,13 @@ if __name__ == '__main__':
                     torch.cuda.empty_cache()
                 if not out_of_memory:
                     break
+                if args.arch in CNX_SPECS and not args.grad_ckpt:
+                    args.grad_ckpt = True       # same batch size, recomputed activations
+                    print('\n*** GPU out of memory: restarting this fold with gradient checkpointing (--grad_ckpt) ***')
+                    continue
                 cfg['bs'] = cfg['bs'] // 2
                 print('\n*** GPU out of memory: restarting this fold with batch size {} ***'.format(cfg['bs']))
-        print('\nBest validation score per model:', {k: round(v, 5) for k, v in scores.items()})
+        print('\n{} per model:'.format('Minus final train loss' if args.full else 'Best validation score'),
+              {k: round(v, 5) for k, v in scores.items()})
 
     finalize(args)

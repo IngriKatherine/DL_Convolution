@@ -66,8 +66,12 @@ NUM_WORKERS = min(8, os.cpu_count() or 1)  # g5.xlarge has 4 vCPUs -> 4 loader p
 
 # Architectures are stored in the .pt file as an index into this list: only ever APPEND to it.
 ARCHS = ['cnn', 'resnet18', 'resnet50', 'efficientnet_v2_s', 'convnext_tiny', 'convnext_small', 'densenet121',
-         'convnext_base', 'efficientnet_v2_m', 'vit_b_16', 'swin_v2_s', 'swin_v2_b']
-DROP_PATH = {'convnext_tiny': 0.1, 'convnext_small': 0.2, 'convnext_base': 0.3}   # stochastic depth
+         'convnext_base', 'efficientnet_v2_m', 'vit_b_16', 'swin_v2_s', 'swin_v2_b',
+         # Day 6: ConvNeXt V1 / V2 with ImageNet-22k pre-training (see ConvNeXt22k below)
+         'convnext_tiny_22k', 'convnext_small_22k', 'convnext_base_22k', 'convnextv2_tiny_22k', 'convnextv2_base_22k']
+DROP_PATH = {'convnext_tiny': 0.1, 'convnext_small': 0.2, 'convnext_base': 0.3,    # stochastic depth
+             'convnext_tiny_22k': 0.1, 'convnext_small_22k': 0.2, 'convnext_base_22k': 0.2,
+             'convnextv2_tiny_22k': 0.1, 'convnextv2_base_22k': 0.2}
 # (Swin-V2 keeps torchvision's own stochastic depth: 0.3 for swin_v2_s, 0.5 for swin_v2_b)
 VIT_PATCH = 16          # vit_b_16: input height and width must be multiples of 16
 
@@ -471,11 +475,196 @@ class ViT(nn.Module):
         return v.heads(x[:, 0])                             # class token -> 6 outputs
 
 
+# ---- ConvNeXt V1 / V2 with ImageNet-22k pre-training ----
+# torchvision only ships ConvNeXt weights trained on ImageNet-1k (1.3M images). The official ConvNeXt
+# (Liu et al. 2022, arXiv:2201.03545, https://github.com/facebookresearch/ConvNeXt) and ConvNeXt V2
+# (Woo et al. 2023, arXiv:2301.00808, https://github.com/facebookresearch/ConvNeXt-V2) releases include
+# models pre-trained on ImageNet-22k (14M images; V2 also FCMAE self-supervised) and fine-tuned on
+# ImageNet-1k at 384x384, which transfer better to fine-grained images such as leaf lesions.
+# The network below is written in plain PyTorch with the SAME parameter names as the official code, so
+# those checkpoints load unchanged (timm-format copies of them, e.g. from the Hugging Face hub, are
+# renamed on load). Weights are only downloaded for training; the test script reads them from the .pt.
+# name: (version, blocks per stage, channels per stage, official checkpoint, timm / Hugging Face name)
+CNX_SPECS = {
+    'convnext_tiny_22k':   (1, (3, 3, 9, 3), (96, 192, 384, 768), 'convnext/convnext_tiny_22k_1k_384.pth',
+                            'convnext_tiny.fb_in22k_ft_in1k_384'),
+    'convnext_small_22k':  (1, (3, 3, 27, 3), (96, 192, 384, 768), 'convnext/convnext_small_22k_1k_384.pth',
+                            'convnext_small.fb_in22k_ft_in1k_384'),
+    'convnext_base_22k':   (1, (3, 3, 27, 3), (128, 256, 512, 1024), 'convnext/convnext_base_22k_1k_384.pth',
+                            'convnext_base.fb_in22k_ft_in1k_384'),
+    'convnextv2_tiny_22k': (2, (3, 3, 9, 3), (96, 192, 384, 768), 'convnext/convnextv2/im22k/convnextv2_tiny_22k_384_ema.pt',
+                            'convnextv2_tiny.fcmae_ft_in22k_in1k_384'),
+    'convnextv2_base_22k': (2, (3, 3, 27, 3), (128, 256, 512, 1024), 'convnext/convnextv2/im22k/convnextv2_base_22k_384_ema.pt',
+                            'convnextv2_base.fcmae_ft_in22k_in1k_384'),
+}
+CNX_WEIGHTS_FILE = {}   # arch -> local checkpoint file (train script option --weights_file), else downloaded
+from torchvision.ops import StochasticDepth     # per-image stochastic depth (drop path)
+import torch.utils.checkpoint
+
+
+class _LayerNorm2d(nn.LayerNorm):
+    '''LayerNorm over the channels of an (N, C, H, W) tensor (the "channels_first" LayerNorm of ConvNeXt).'''
+    def forward(self, x):
+        return F.layer_norm(x.permute(0, 2, 3, 1), self.normalized_shape, self.weight, self.bias,
+                            self.eps).permute(0, 3, 1, 2)
+
+
+class _GRN(nn.Module):
+    '''Global Response Normalization (ConvNeXt V2): each channel is scaled by its spatial L2 norm relative
+    to the mean over channels. Input (N, H, W, C). The norm is taken in float32 (no fp16 overflow).'''
+    def __init__(self, dim):
+        super(_GRN, self).__init__()
+        self.gamma = nn.Parameter(torch.zeros(1, 1, 1, dim))
+        self.beta = nn.Parameter(torch.zeros(1, 1, 1, dim))
+
+    def forward(self, x):
+        gx = torch.norm(x.float(), p=2, dim=(1, 2), keepdim=True)
+        nx = gx / (gx.mean(dim=-1, keepdim=True) + 1e-6)
+        return self.gamma * (x * nx) + self.beta + x
+
+
+class _CNXBlock(nn.Module):
+    '''ConvNeXt block: 7x7 depth-wise conv -> LayerNorm -> 1x1 (4x wider) -> GELU [-> GRN in V2] -> 1x1,
+    [x layer scale in V1], stochastic depth, residual connection.'''
+    def __init__(self, dim, drop_path, version):
+        super(_CNXBlock, self).__init__()
+        self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.pwconv1 = nn.Linear(dim, 4 * dim)
+        self.act = nn.GELU()
+        self.grn = _GRN(4 * dim) if version == 2 else None
+        self.pwconv2 = nn.Linear(4 * dim, dim)
+        self.gamma = nn.Parameter(1e-6 * torch.ones(dim)) if version == 1 else None
+        self.drop_path = StochasticDepth(drop_path, 'row')
+
+    def forward(self, x):
+        y = self.dwconv(x).permute(0, 2, 3, 1)          # (N, H, W, C)
+        y = self.act(self.pwconv1(self.norm(y)))
+        if self.grn is not None:
+            y = self.grn(y)
+        y = self.pwconv2(y)
+        if self.gamma is not None:
+            y = self.gamma * y
+        return x + self.drop_path(y.permute(0, 3, 1, 2))
+
+
+class ConvNeXt22k(nn.Module):
+    '''ConvNeXt V1 / V2 (official layout and parameter names): stem (4x4 stride-4 conv + LayerNorm), then
+    4 stages of blocks with a LayerNorm + 2x2 stride-2 conv between them, global average pool, LayerNorm,
+    linear head (6 outputs here). Works at any input size.'''
+    def __init__(self, arch, outputs, drop_path=0.0):
+        super(ConvNeXt22k, self).__init__()
+        version, depths, dims = CNX_SPECS[arch][:3]
+        self.downsample_layers = nn.ModuleList(
+            [nn.Sequential(nn.Conv2d(3, dims[0], kernel_size=4, stride=4), _LayerNorm2d(dims[0], eps=1e-6))] +
+            [nn.Sequential(_LayerNorm2d(dims[i], eps=1e-6), nn.Conv2d(dims[i], dims[i + 1], kernel_size=2, stride=2))
+             for i in range(3)])
+        rates = torch.linspace(0, drop_path, sum(depths)).tolist()   # stochastic depth grows with depth
+        self.stages, k = nn.ModuleList(), 0
+        for i in range(4):
+            self.stages.append(nn.Sequential(*[_CNXBlock(dims[i], rates[k + j], version) for j in range(depths[i])]))
+            k += depths[i]
+        self.norm = nn.LayerNorm(dims[-1], eps=1e-6)
+        self.head = nn.Linear(dims[-1], outputs)
+        self.grad_ckpt = False          # training option: recompute block activations (less GPU memory)
+
+    def forward(self, x):
+        for down, stage in zip(self.downsample_layers, self.stages):
+            x = down(x)
+            if self.grad_ckpt and self.training:
+                for blk in stage:
+                    x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
+            else:
+                x = stage(x)
+        return self.head(self.norm(x.mean((-2, -1))))
+
+
+def _cnx_official_names(sd):
+    '''Checkpoint state_dict (official or timm layout) -> official parameter names, without the
+    1000-class ImageNet head.'''
+    for key in ('model', 'state_dict', 'model_ema'):
+        if key in sd and isinstance(sd[key], dict):
+            sd = sd[key]
+            break
+    sd = {(k[7:] if k.startswith('module.') else k): v for k, v in sd.items()}
+    timm_layout = 'stem.0.weight' in sd or 'head.fc.weight' in sd
+    out = {}
+    for k, v in sd.items():
+        if timm_layout:                                              # timm layout -> official layout
+            k = k.replace('stem.', 'downsample_layers.0.')
+            k = re.sub(r'stages\.(\d+)\.downsample\.(\d+)\.', r'downsample_layers.\1.\2.', k)
+            k = re.sub(r'stages\.(\d+)\.blocks\.(\d+)\.', r'stages.\1.\2.', k)
+            k = k.replace('conv_dw', 'dwconv').replace('mlp.fc1', 'pwconv1').replace('mlp.fc2', 'pwconv2')
+            if 'mlp.grn' in k:
+                k = k.replace('mlp.grn.weight', 'grn.gamma').replace('mlp.grn.bias', 'grn.beta')
+                v = v.reshape(1, 1, 1, -1)
+            k = k.replace('head.norm.', 'norm.').replace('head.fc.', 'head.')
+        if k.startswith('head.'):
+            continue
+        out[k] = v
+    return out
+
+
+def load_convnext22k_weights(net, arch):
+    '''Copies the ImageNet-22k checkpoint of `arch` into `net` (every tensor except the head is checked).
+    Source: the file given with --weights_file, else the official release (dl.fbaipublicfiles.com), else
+    the timm copy on the Hugging Face hub. Downloads are kept in the torch hub folder.'''
+    file = CNX_WEIGHTS_FILE.get(arch)
+    if not file:
+        folder = os.path.join(torch.hub.get_dir(), 'checkpoints')
+        os.makedirs(folder, exist_ok=True)
+        official, timm_name = CNX_SPECS[arch][3], CNX_SPECS[arch][4]
+        hf = 'https://huggingface.co/timm/{}/resolve/main/'.format(timm_name)
+        urls = [('https://dl.fbaipublicfiles.com/' + official, os.path.join(folder, os.path.basename(official))),
+                (hf + 'pytorch_model.bin', os.path.join(folder, timm_name + '.bin')),
+                (hf + 'model.safetensors', os.path.join(folder, timm_name + '.safetensors'))]
+        errors = []
+        for url, dst in urls:
+            if os.path.exists(dst):
+                file = dst
+                break
+            try:
+                print('Downloading the ImageNet-22k weights of {} from {}'.format(arch, url))
+                torch.hub.download_url_to_file(url, dst + '.part', progress=True)
+                os.replace(dst + '.part', dst)
+                file = dst
+                break
+            except Exception as e:                                   # try the next source
+                errors.append('{}: {}'.format(url, e))
+        if not file:
+            raise IOError('Could not download the weights of {}:\n  {}\n  Download one of these files by hand and '
+                          'pass it with --weights_file.'.format(arch, '\n  '.join(errors)))
+    if file.endswith('.safetensors'):
+        from safetensors.torch import load_file      # pip install safetensors (only needed for this source)
+        sd = load_file(file)
+    else:
+        try:
+            sd = torch.load(file, map_location='cpu', weights_only=True)
+        except TypeError:                   # torch < 1.13 has no weights_only
+            sd = torch.load(file, map_location='cpu')
+        except Exception:                   # older checkpoints may pickle extra objects next to the weights
+            sd = torch.load(file, map_location='cpu', weights_only=False)
+    sd = _cnx_official_names(sd)
+    own = net.state_dict()
+    bad = [k for k, v in sd.items() if k not in own or tuple(own[k].shape) != tuple(v.shape)]
+    missing = [k for k in own if k not in sd and not k.startswith('head.')]
+    if bad or missing:
+        raise RuntimeError('{} does not match {}: unexpected/mis-shaped {} ..., missing {} ...'.format(
+            file, arch, bad[:5], missing[:5]))
+    net.load_state_dict(sd, strict=False)
+    print('Loaded ImageNet-22k weights for {} from {} ({} tensors)'.format(arch, file, len(sd)))
+
+
 def build_backbone(arch, outputs, pretrained, img_hw=None):
     if arch == 'cnn':
         return CNN(outputs)
     if arch == 'vit_b_16':
         return ViT(outputs, img_hw, pretrained)
+    if arch in CNX_SPECS:
+        net = ConvNeXt22k(arch, outputs, DROP_PATH.get(arch, 0.0))
+        if pretrained:
+            load_convnext22k_weights(net, arch)
+        return net
     fn = getattr(models, arch)
     kwargs = {'stochastic_depth_prob': DROP_PATH[arch]} if arch in DROP_PATH else {}
     try:                                     # torchvision >= 0.13

@@ -8,9 +8,11 @@
 # directory, averages their predictions (ensemble) and writes results_Matthew.xlsx and one
 # summary file per model (summary_Matthew1.txt ...). Architecture, input size, ensemble weight
 # thresholds and the number of test-time flips are read from the .pt files; no pretrained weights
-# are downloaded. Models trained with background removal (bg_removed=1 in the .pt) need rembg
-# (installed above) and its U^2-Net weights, which rembg downloads once on first use. Any number of models (and of input sizes) is accepted: each original image is
-# decoded once and shrunk to every size the models need.
+# are downloaded. Models trained with background removal (bg_removed=1 in the .pt) cut out the
+# leaf with U^2-Net on the GPU (PyTorch only, no extra package); its published weights (176 MB,
+# from the rembg project's GitHub release, checked by sha256) are downloaded once on first use
+# (or read from a u2net.onnx file placed next to this script). Any number of models (and of input
+# sizes) is accepted: each original image is decoded once and shrunk to every size the models need.
 import random
 import re
 import time
@@ -34,10 +36,6 @@ try:
     import openpyxl     # pandas needs it to read / write .xlsx
 except ImportError:
     os.system("sudo pip install openpyxl")
-try:
-    import rembg        # background removal, used by the models trained with --bg
-except ImportError:
-    os.system("sudo pip install rembg onnxruntime")
 
 ## folder "Data" images
 ## folder "excel" excel file , whatever is there is the file
@@ -73,12 +71,14 @@ DROP_PATH = {'convnext_tiny': 0.1, 'convnext_small': 0.2, 'convnext_base': 0.3} 
 # (Swin-V2 keeps torchvision's own stochastic depth: 0.3 for swin_v2_s, 0.5 for swin_v2_b)
 VIT_PATCH = 16          # vit_b_16: input height and width must be multiples of 16
 
-# Background removal (rembg, U^2-Net; https://github.com/danielgatis/rembg). Models trained with
-# --bg store bg_removed=1 in their .pt file; their images get the background blacked out, both when
-# the training cache is built and in the test script. Older models (bg_removed=0) are unaffected.
-BG_MODEL = 'u2net'
+# Background removal: U^2-Net (Qin et al. 2020) with the weights released by rembg
+# (https://github.com/danielgatis/rembg), re-implemented below in PyTorch so it runs on the GPU and
+# needs no extra package. Models trained with --bg store bg_removed=1 in their .pt file; their images
+# get the background blacked out, both when the training cache is built and in the test script.
+# Older models (bg_removed=0) are unaffected.
 BG_MIN_AREA = 0.05      # if less than 5% of the picture is kept, the mask failed: keep the whole image
 BG_MARGIN = 0.02        # grow the mask by 2% of the image size so lesions on the leaf edge are never cut
+BG_CHUNK = 4            # images per U^2-Net forward pass (memory)
 
 OLD_CACHE_HW = (384, 576)   # models saved before the cache size was stored inside the .pt file
 CACHE_JPEG_QUALITY = 97
@@ -97,61 +97,252 @@ def as_source(hw):
 _BG = {}
 
 
-def _bg_session():
-    '''rembg session of THIS process (loader workers each make their own: a session must not be
-    shared across a fork). Installs rembg if needed; the U^2-Net weights are downloaded on first use.'''
-    if _BG.get('pid') == os.getpid():
-        return _BG['session']
-    try:
-        import rembg
-    except ImportError:
-        import subprocess, importlib, sys as _sys
-        subprocess.run([_sys.executable, '-m', 'pip', 'install', 'rembg', 'onnxruntime'])
-        importlib.invalidate_caches()
-        import rembg
-    import onnxruntime as ort
-    in_worker = data.get_worker_info() is not None
-    opts = ort.SessionOptions()
-    # each loader process gets 1 thread (they run in parallel); the main process uses every core
-    opts.intra_op_num_threads = 1 if in_worker else (os.cpu_count() or 1)
-    opts.inter_op_num_threads = 1
-    opts.enable_cpu_mem_arena = False          # about 200 MB less memory per process
-    try:
-        session = rembg.new_session(BG_MODEL, sess_opts=opts, providers=['CPUExecutionProvider'])
-    except TypeError:                                            # older rembg
-        session = rembg.new_session(BG_MODEL, providers=['CPUExecutionProvider'])
-    _BG.update(pid=os.getpid(), session=session, remove=rembg.remove)
-    return session
+U2NET_URL = 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx'
+U2NET_SHA256 = '8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491'
 
 
-def prepare_background_removal():
-    '''Main process, before the loader workers start: install rembg and download the weights once
-    (so parallel workers never download the same file at the same time), then free the memory.'''
-    _bg_session()
-    _BG.clear()
+class _ConvRelu(nn.Module):
+    '''REBNCONV of U^2-Net with its batch norm folded into the convolution (as in the released file).'''
+    def __init__(self, cin, cout, dil=1):
+        super(_ConvRelu, self).__init__()
+        self.conv = nn.Conv2d(cin, cout, 3, padding=dil, dilation=dil)
+
+    def forward(self, x):
+        return torch.relu(self.conv(x))
 
 
-def remove_background(img_bgr):
-    '''Blacks out everything except the leaf. CPU only, so the result is the same on every machine.'''
-    session = _bg_session()
-    h, w = img_bgr.shape[:2]
-    mask = np.asarray(_BG['remove'](cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB), session=session, only_mask=True))
-    if mask.ndim == 3:
-        mask = mask[..., -1]
-    if mask.shape[:2] != (h, w):
-        mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
-    if (mask > 127).mean() < BG_MIN_AREA:
-        return img_bgr
-    k = max(3, int(round(BG_MARGIN * max(h, w)))) | 1            # odd kernel size
-    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
-    mask = cv2.GaussianBlur(mask, (k, k), 0)                     # soft edge instead of a hard cut
-    alpha = mask.astype(np.float32)[..., None] / 255.0
-    return np.clip(img_bgr.astype(np.float32) * alpha + 0.5, 0, 255).astype(np.uint8)
+def _up(x, ref):
+    return F.interpolate(x, size=ref.shape[2:], mode='bilinear', align_corners=False)
+
+
+class _RSU(nn.Module):
+    '''Residual U-block RSU-L (Qin et al. 2020). levels = L; dilated=True gives RSU-4F (no pooling).'''
+    def __init__(self, levels, cin, mid, cout, dilated=False):
+        super(_RSU, self).__init__()
+        self.levels, self.dilated = levels, dilated
+        self.cin = _ConvRelu(cin, cout)
+        d = [1, 2, 4, 8] if dilated else [1] * (levels - 1) + [2]
+        self.enc = nn.ModuleList([_ConvRelu(cout if i == 0 else mid, mid, d[i]) for i in range(levels)])
+        self.dec = nn.ModuleList([_ConvRelu(mid * 2, cout if i == 0 else mid, d[i]) for i in range(levels - 1)])
+
+    def forward(self, x):
+        hxin = self.cin(x)
+        hs, hx = [], hxin
+        for i, layer in enumerate(self.enc):
+            if i > 0 and not self.dilated and i < self.levels - 1:
+                hx = F.max_pool2d(hx, 2, 2, ceil_mode=True)
+            hx = layer(hx)
+            hs.append(hx)
+        hx = hs[-1]
+        for i in range(self.levels - 2, -1, -1):
+            hx = self.dec[i](torch.cat([hx, hs[i]], 1))
+            if i > 0 and not self.dilated:
+                hx = _up(hx, hs[i - 1])
+        return hx + hxin
+
+
+class U2Net(nn.Module):
+    '''U^2-Net salient-object network (Qin et al. 2020, https://github.com/xuebinqin/U-2-Net), used for
+    background removal with the weights released by rembg (https://github.com/danielgatis/rembg).
+    Re-implemented in PyTorch so that it runs on the GPU and needs no extra package.'''
+    def __init__(self):
+        super(U2Net, self).__init__()
+        self.stages = nn.ModuleList([_RSU(7, 3, 32, 64), _RSU(6, 64, 32, 128), _RSU(5, 128, 64, 256),
+                                     _RSU(4, 256, 128, 512), _RSU(4, 512, 256, 512, True), _RSU(4, 512, 256, 512, True)])
+        self.dstages = nn.ModuleList([_RSU(4, 1024, 256, 512, True), _RSU(4, 1024, 128, 256), _RSU(5, 512, 64, 128),
+                                      _RSU(6, 256, 32, 64), _RSU(7, 128, 16, 64)])
+        self.side = nn.ModuleList([nn.Conv2d(c, 1, 3, padding=1) for c in (64, 64, 128, 256, 512, 512)])
+        self.outconv = nn.Conv2d(6, 1, 1)
+
+    def forward(self, x):
+        hs = []
+        for i, st in enumerate(self.stages):
+            if i > 0:
+                x = F.max_pool2d(x, 2, 2, ceil_mode=True)
+            x = st(x)
+            hs.append(x)
+        dec = [hs[5]]
+        for j, st in enumerate(self.dstages):
+            skip = hs[4 - j]
+            x = st(torch.cat([_up(x, skip), skip], 1))
+            dec.append(x)
+        # dec = [hx6, hx5d, hx4d, hx3d, hx2d, hx1d]
+        d1 = self.side[0](dec[5])
+        sides = [d1] + [_up(self.side[k](dec[5 - k]), d1) for k in range(1, 6)]
+        return torch.sigmoid(self.outconv(torch.cat(sides, 1)))
+
+
+def _onnx_initializers(raw):
+    '''Minimal reader for the weights of an .onnx file (protobuf), so that no onnx package is needed.
+    Returns ({name: float32 array}, [(weight name, bias name) of every Conv node in graph order]).'''
+    def varint(b, i):
+        r = s = 0
+        while True:
+            c = b[i]
+            i += 1
+            r |= (c & 0x7F) << s
+            s += 7
+            if c < 0x80:
+                return r, i
+
+    def fields(b):
+        i, n = 0, len(b)
+        while i < n:
+            key, i = varint(b, i)
+            f, t = key >> 3, key & 7
+            if t == 0:
+                v, i = varint(b, i)
+            elif t == 2:
+                ln, i = varint(b, i)
+                v, i = b[i:i + ln], i + ln
+            elif t == 1:
+                v, i = b[i:i + 8], i + 8
+            elif t == 5:
+                v, i = b[i:i + 4], i + 4
+            else:
+                raise ValueError('unsupported protobuf wire type')
+            yield f, t, v
+
+    graph = [v for f, t, v in fields(raw) if f == 7][0]              # ModelProto.graph
+    tensors, convs = {}, []
+    for f, t, v in fields(graph):
+        if f == 5:                                                   # GraphProto.initializer (TensorProto)
+            dims, name, data, fdata = [], None, None, []
+            for g, tt, w in fields(v):
+                if g == 1:
+                    if tt == 0:
+                        dims.append(w)
+                    else:                                            # packed dims
+                        j = 0
+                        while j < len(w):
+                            d, j = varint(w, j)
+                            dims.append(d)
+                elif g == 8:
+                    name = w.decode()
+                elif g == 9:
+                    data = w
+                elif g == 4:
+                    fdata.append(w)
+            arr = np.frombuffer(data, dtype='<f4') if data is not None else np.frombuffer(b''.join(fdata), dtype='<f4')
+            tensors[name] = arr.reshape(dims).copy()
+        elif f == 1:                                                 # GraphProto.node (NodeProto)
+            ins, op = [], None
+            for g, tt, w in fields(v):
+                if g == 1:
+                    ins.append(w.decode())
+                elif g == 4:
+                    op = w.decode()
+            if op == 'Conv':
+                convs.append((ins[1], ins[2] if len(ins) > 2 else None))
+    return tensors, convs
+
+
+def load_u2net():
+    '''U^2-Net on the device: downloads the released weights once (checked by sha256) into the torch
+    hub folder, copies them into the PyTorch module in execution order and checks every shape.'''
+    if 'net' in _BG:
+        return _BG['net']
+    file = os.path.join(os.getcwd(), 'u2net.onnx')     # a copy next to the script is used first
+    if not os.path.exists(file):
+        folder = os.path.join(torch.hub.get_dir(), 'u2net')
+        os.makedirs(folder, exist_ok=True)
+        file = os.path.join(folder, 'u2net.onnx')
+    if not os.path.exists(file):
+        print('Downloading the U^2-Net background-removal weights (176 MB, once) to', file)
+        torch.hub.download_url_to_file(U2NET_URL, file + '.part', hash_prefix=None, progress=True)
+        os.replace(file + '.part', file)
+    import hashlib
+    with open(file, 'rb') as fh:
+        raw = fh.read()
+    if hashlib.sha256(raw).hexdigest() != U2NET_SHA256:
+        os.remove(file)
+        raise IOError('{} is damaged (checksum mismatch): it was deleted, run again to download it again'.format(file))
+    tensors, conv_nodes = _onnx_initializers(raw)
+    net = U2Net()
+    order = []                                       # the module's convolutions in execution order
+    hooks = [m.register_forward_hook(lambda m, i, o: order.append(m)) for m in net.modules() if isinstance(m, nn.Conv2d)]
+    with torch.no_grad():
+        net(torch.zeros(1, 3, 64, 64))
+    for h in hooks:
+        h.remove()
+    if len(order) != len(conv_nodes):
+        raise RuntimeError('U^2-Net: {} convolutions in the module, {} in the file'.format(len(order), len(conv_nodes)))
+    with torch.no_grad():
+        for m, (wn, bn) in zip(order, conv_nodes):
+            w, b = torch.from_numpy(tensors[wn]), torch.from_numpy(tensors[bn])
+            if w.shape != m.weight.shape or b.shape != m.bias.shape:
+                raise RuntimeError('U^2-Net: weight shape mismatch {} vs {}'.format(tuple(w.shape), tuple(m.weight.shape)))
+            m.weight.copy_(w)
+            m.bias.copy_(b)
+    _BG['net'] = net.to(device).eval()
+    return _BG['net']
+
+
+def background_masks(x):
+    '''x: uint8 RGB batch (N, 3, H, W) on the device -> leaf mask (N, 1, H, W) in 0..1, computed like
+    rembg does for U^2-Net (320x320 input, scaled by the image maximum, ImageNet normalisation,
+    min-max scaled output), in float32 without TF32 so the same image always gives the same mask.'''
+    net = load_u2net()
+    n, _, h, w = x.shape
+    with torch.no_grad(), torch.backends.cudnn.flags(enabled=True, benchmark=False, deterministic=True, allow_tf32=False):
+        prev = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            z = F.interpolate(x.float(), size=(320, 320), mode='bilinear', align_corners=False, antialias=True)
+            z = z / z.amax(dim=(1, 2, 3), keepdim=True).clamp_min(1.0)
+            z = (z - torch.tensor(MEAN, device=x.device).view(1, 3, 1, 1)) / torch.tensor(STD, device=x.device).view(1, 3, 1, 1)
+            # 4 images at a time: U^2-Net keeps large full-resolution activations (about 1 GB per 4 images)
+            p = torch.cat([net(z[i:i + BG_CHUNK]) for i in range(0, n, BG_CHUNK)])
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev
+        lo = p.amin(dim=(1, 2, 3), keepdim=True)
+        hi = p.amax(dim=(1, 2, 3), keepdim=True)
+        p = (p - lo) / (hi - lo).clamp_min(1e-6)
+        return F.interpolate(p, size=(h, w), mode='bilinear', align_corners=False).clamp(0, 1)
+
+
+def remove_background_batch(x):
+    '''x: uint8 RGB batch (N, 3, H, W) on the device -> same batch with everything but the leaf black.
+    The mask is grown by BG_MARGIN of the image size (so lesions on the leaf edge are never cut) and
+    softened; if the mask keeps less than BG_MIN_AREA of the picture it failed and the image is kept.'''
+    m = background_masks(x)
+    h, w = x.shape[2:]
+    k = max(3, int(round(BG_MARGIN * max(h, w)))) | 1               # odd kernel size
+    with torch.no_grad():
+        m = (m > 0.5).float()                                           # leaf or not: no half-dimmed areas
+        keep_all = (m.mean(dim=(1, 2, 3)) < BG_MIN_AREA).view(-1, 1, 1, 1)
+        m = F.max_pool2d(m, k, 1, k // 2)                               # dilation
+        m = F.avg_pool2d(F.pad(m, [k // 2] * 4, mode='replicate'), k, 1)  # soft edge
+        m = torch.where(keep_all, torch.ones_like(m), m)
+        return (x.float() * m + 0.5).clamp(0, 255).to(torch.uint8)
+
+
+def jpeg_roundtrip(img_rgb):
+    '''RGB uint8 -> the same image after one quality-CACHE_JPEG_QUALITY jpg encode/decode (as in the cache).'''
+    bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+    bgr = cv2.imdecode(cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, CACHE_JPEG_QUALITY])[1], cv2.IMREAD_COLOR)
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def finish_background(xs, sources):
+    '''Loader output for the test split -> model input. For each background-removed source the loader
+    delivers the plain resized images; here the leaf is cut out on the GPU and the result goes through
+    the same single jpg encode/decode as the training cache, so the model sees exactly the cached pixels.'''
+    out = []
+    for x, src in zip(xs, sources):
+        if src[2]:
+            y = remove_background_batch(x.to(device)).permute(0, 2, 3, 1).cpu().numpy()
+            y = np.stack([jpeg_roundtrip(np.ascontiguousarray(im)) for im in y])
+            x = torch.from_numpy(y).permute(0, 3, 1, 2).contiguous()
+        out.append(x)
+    return out
 
 
 def load_images(file, hws, jpeg=True):
     '''Original jpg -> one RGB uint8 array per requested source (height, width[, background removed]).
-    Used to build the training cache and by the test script, so both see identical pixels.'''
+    Used to build the training cache and by the test script, so both see identical pixels.
+    For a background-removed source the image is returned resized only: the caller cuts out the leaf
+    on the GPU (remove_background_batch) and then applies the jpg encode/decode (jpeg_roundtrip).'''
     reduced = cv2.imread(file, cv2.IMREAD_REDUCED_COLOR_2)      # decode at half size: about 2x faster
     full = None
     out = []
@@ -169,7 +360,10 @@ def load_images(file, hws, jpeg=True):
             img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
         img = cv2.resize(img, (hw[1], hw[0]), interpolation=cv2.INTER_AREA)
         if src[2]:
-            img = remove_background(img)
+            # background removal runs on the GPU in the main process (remove_background_batch);
+            # the loader only delivers the plain resized image for this source
+            out.append(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+            continue
         # The training cache stores this image as a quality-97 jpg. Do the same encode/decode here so
         # that the test script feeds the models exactly the pixels they were trained and tuned on.
         # (jpeg=False is used only when writing the cache file itself, which does the single encode.)
@@ -387,6 +581,8 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
     out = []
     with torch.no_grad():
         for xs, _ in tqdm(loader, desc=desc):
+            if getattr(loader.dataset, 'raw_bg', False):          # test script: cut out the leaf (GPU)
+                xs = finish_background(xs, loader.dataset.hws)
             xs = [x.to(device, non_blocking=True) for x in xs]
             p = 0
             for m, w, s in zip(model_list, weights, source):
@@ -514,6 +710,7 @@ class Dataset(data.Dataset):
         self.list_IDs = list(list_IDs)          # image file names
         self.targets = np.asarray(targets, dtype=np.float32)
         self.hws = [as_source(hw) for hw in hws]
+        self.raw_bg = True      # background-removed sources arrive plain: predict_probs cuts out the leaf on the GPU
 
     def __len__(self):
         #Denotes the total number of samples'
@@ -588,11 +785,11 @@ def test_model(list_of_metrics, list_of_agg , pretrained = False):
     ## read_data creates the dataloader: one image tensor per cache size the models were trained on
     hws = sorted(set(cache_hw_of(m) for m in model_list))
     print('Device: {} | models: {} ({} used) | input sizes: {} | flipped views per model: {}'.format(
-        device, [model_file(n) for n in list_model_numbers()], len(model_list),
+        device + (' (' + torch.cuda.get_device_name(0) + ')' if device != 'cpu' else ' (no GPU found: running on the CPU)'), [model_file(n) for n in list_model_numbers()], len(model_list),
         ['{}x{}{}'.format(hw[0], hw[1], ' background removed' if hw[2] else '') for hw in hws],
         min(int(m.tta_views) for m in model_list) if TTA else 1))
     if any(hw[2] for hw in hws):
-        prepare_background_removal()        # install / download once here, before the loader workers start
+        load_u2net()                        # background-removal network: download once, load on the GPU
     test_ds = read_data(target_type = 2, hws = hws)
 
     #  Create the evalution
