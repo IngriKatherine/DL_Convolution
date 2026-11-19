@@ -14,7 +14,9 @@
 # (or read from a u2net.onnx file placed next to this script). Any number of models (and of input
 # sizes) is accepted: each original image is decoded once and shrunk to every size the models need.
 import random
+import math
 import re
+import sys
 import time
 from sklearn.preprocessing import LabelEncoder
 from sklearn.preprocessing import MultiLabelBinarizer
@@ -68,10 +70,13 @@ NUM_WORKERS = min(8, os.cpu_count() or 1)  # g5.xlarge has 4 vCPUs -> 4 loader p
 ARCHS = ['cnn', 'resnet18', 'resnet50', 'efficientnet_v2_s', 'convnext_tiny', 'convnext_small', 'densenet121',
          'convnext_base', 'efficientnet_v2_m', 'vit_b_16', 'swin_v2_s', 'swin_v2_b',
          # Day 6: ConvNeXt V1 / V2 with ImageNet-22k pre-training (see ConvNeXt22k below)
-         'convnext_tiny_22k', 'convnext_small_22k', 'convnext_base_22k', 'convnextv2_tiny_22k', 'convnextv2_base_22k']
+         'convnext_tiny_22k', 'convnext_small_22k', 'convnext_base_22k', 'convnextv2_tiny_22k', 'convnextv2_base_22k',
+         # Day 7: DINOv2 ViT-B/14 (see DINOv2 below) and EVA-02 Base (timm, see TIMM_SPECS)
+         'dinov2_vitb14', 'eva02_base_448']
 DROP_PATH = {'convnext_tiny': 0.1, 'convnext_small': 0.2, 'convnext_base': 0.3,    # stochastic depth
              'convnext_tiny_22k': 0.1, 'convnext_small_22k': 0.2, 'convnext_base_22k': 0.2,
-             'convnextv2_tiny_22k': 0.1, 'convnextv2_base_22k': 0.2}
+             'convnextv2_tiny_22k': 0.1, 'convnextv2_base_22k': 0.2, 'dinov2_vitb14': 0.1,
+             'eva02_base_448': 0.1}
 # (Swin-V2 keeps torchvision's own stochastic depth: 0.3 for swin_v2_s, 0.5 for swin_v2_b)
 VIT_PATCH = 16          # vit_b_16: input height and width must be multiples of 16
 
@@ -511,16 +516,22 @@ class _LayerNorm2d(nn.LayerNorm):
 
 class _GRN(nn.Module):
     '''Global Response Normalization (ConvNeXt V2): each channel is scaled by its spatial L2 norm relative
-    to the mean over channels. Input (N, H, W, C). The norm is taken in float32 (no fp16 overflow).'''
+    to the mean over channels. Input (N, H, W, C).
+    out = gamma * (x * nx) + beta + x  is computed as  x * (1 + gamma * nx) + beta  (the same formula), with
+    the norm accumulated in float32 (no fp16 overflow) but without float32 copies of x: the earlier version
+    kept about 5x the size of x per block for the backward pass under mixed precision, which made
+    convnextv2 run out of GPU memory at 640x960 and need the slower gradient checkpointing.'''
     def __init__(self, dim):
         super(_GRN, self).__init__()
         self.gamma = nn.Parameter(torch.zeros(1, 1, 1, dim))
         self.beta = nn.Parameter(torch.zeros(1, 1, 1, dim))
 
     def forward(self, x):
-        gx = torch.norm(x.float(), p=2, dim=(1, 2), keepdim=True)
-        nx = gx / (gx.mean(dim=-1, keepdim=True) + 1e-6)
-        return self.gamma * (x * nx) + self.beta + x
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            gx = torch.linalg.vector_norm(x, ord=2, dim=(1, 2), keepdim=True, dtype=torch.float32)
+            nx = gx / (gx.mean(dim=-1, keepdim=True) + 1e-6)              # (N, 1, 1, C): small
+            scale = (1 + self.gamma.float() * nx).to(x.dtype)
+            return x * scale + self.beta.to(x.dtype)
 
 
 class _CNXBlock(nn.Module):
@@ -655,11 +666,229 @@ def load_convnext22k_weights(net, arch):
     print('Loaded ImageNet-22k weights for {} from {} ({} tensors)'.format(arch, file, len(sd)))
 
 
+# ---- DINOv2 ViT-B/14 (Oquab et al. 2023, arXiv:2304.07193, https://github.com/facebookresearch/dinov2) ----
+# Self-supervised Vision Transformer pre-trained on 142M curated images (LVD-142M). Its patch features are
+# known to be strong for fine-grained detail, and as a transformer it makes different mistakes from the
+# ConvNeXt models, which is what the ensemble needs. Written in plain PyTorch with the same parameter names
+# as the official release (and timm), so the official checkpoint loads unchanged. Patch size 14: the input
+# height and width must be multiples of 14 (448x672 = 32x48 = 1536 patches). Head: class token and the mean
+# of the patch tokens (after the final LayerNorm), concatenated -> 6 outputs.
+DINO_SPECS = {
+    # name: (width, depth, heads, official checkpoint, timm / Hugging Face name)
+    'dinov2_vitb14': (768, 12, 12, 'dinov2/dinov2_vitb14/dinov2_vitb14_pretrain.pth', 'vit_base_patch14_dinov2.lvd142m'),
+}
+DINO_PATCH = 14
+
+
+class _DinoPatchEmbed(nn.Module):
+    def __init__(self, dim):
+        super(_DinoPatchEmbed, self).__init__()
+        self.proj = nn.Conv2d(3, dim, kernel_size=DINO_PATCH, stride=DINO_PATCH)
+
+    def forward(self, x):
+        return self.proj(x).flatten(2).transpose(1, 2)              # (N, patches, dim)
+
+
+class _DinoAttention(nn.Module):
+    def __init__(self, dim, heads):
+        super(_DinoAttention, self).__init__()
+        self.heads = heads
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x):
+        n, t, c = x.shape
+        q, k, v = self.qkv(x).reshape(n, t, 3, self.heads, c // self.heads).permute(2, 0, 3, 1, 4).unbind(0)
+        x = F.scaled_dot_product_attention(q, k, v)                 # flash / memory-efficient attention on the GPU
+        return self.proj(x.transpose(1, 2).reshape(n, t, c))
+
+
+class _DinoMlp(nn.Module):
+    def __init__(self, dim):
+        super(_DinoMlp, self).__init__()
+        self.fc1 = nn.Linear(dim, 4 * dim)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(4 * dim, dim)
+
+    def forward(self, x):
+        return self.fc2(self.act(self.fc1(x)))
+
+
+class _DinoLayerScale(nn.Module):
+    def __init__(self, dim):
+        super(_DinoLayerScale, self).__init__()
+        self.gamma = nn.Parameter(1e-5 * torch.ones(dim))
+
+    def forward(self, x):
+        return x * self.gamma
+
+
+class _DinoBlock(nn.Module):
+    def __init__(self, dim, heads, drop_path):
+        super(_DinoBlock, self).__init__()
+        self.norm1 = nn.LayerNorm(dim, eps=1e-6)
+        self.attn = _DinoAttention(dim, heads)
+        self.ls1 = _DinoLayerScale(dim)
+        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
+        self.mlp = _DinoMlp(dim)
+        self.ls2 = _DinoLayerScale(dim)
+        self.drop_path = StochasticDepth(drop_path, 'row') if drop_path > 0 else nn.Identity()
+
+    def forward(self, x):
+        x = x + self.drop_path(self.ls1(self.attn(self.norm1(x))))
+        return x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
+
+
+class DINOv2(nn.Module):
+    def __init__(self, arch, outputs, img_hw, drop_path=0.0):
+        super(DINOv2, self).__init__()
+        dim, depth, heads = DINO_SPECS[arch][:3]
+        self.grid = (int(img_hw[0]) // DINO_PATCH, int(img_hw[1]) // DINO_PATCH)
+        self.patch_embed = _DinoPatchEmbed(dim)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, 1 + self.grid[0] * self.grid[1], dim))
+        rates = torch.linspace(0, drop_path, depth).tolist()
+        self.blocks = nn.ModuleList([_DinoBlock(dim, heads, r) for r in rates])
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.head = nn.Linear(2 * dim, outputs)
+        self.grad_ckpt = False          # training option: recompute block activations (less GPU memory)
+
+    def forward(self, x):
+        x = self.patch_embed(x)
+        x = torch.cat([self.cls_token.expand(x.shape[0], -1, -1), x], 1) + self.pos_embed
+        for blk in self.blocks:
+            if self.grad_ckpt and self.training:
+                x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
+            else:
+                x = blk(x)
+        x = self.norm(x)
+        return self.head(torch.cat([x[:, 0], x[:, 1:].mean(1)], 1))
+
+
+def load_dinov2_weights(net, arch):
+    '''Copies the pre-trained DINOv2 checkpoint into `net` (every tensor except the new head is checked); the
+    position embedding of the 37x37 pre-training grid is resized (bicubic) to the grid of the input size.
+    Source: --weights_file, else the official release (dl.fbaipublicfiles.com), else the timm copy on the
+    Hugging Face hub. Downloads are kept in the torch hub folder.'''
+    file = CNX_WEIGHTS_FILE.get(arch)
+    if not file:
+        folder = os.path.join(torch.hub.get_dir(), 'checkpoints')
+        os.makedirs(folder, exist_ok=True)
+        official, timm_name = DINO_SPECS[arch][3], DINO_SPECS[arch][4]
+        hf = 'https://huggingface.co/timm/{}/resolve/main/'.format(timm_name)
+        urls = [('https://dl.fbaipublicfiles.com/' + official, os.path.join(folder, os.path.basename(official))),
+                (hf + 'pytorch_model.bin', os.path.join(folder, timm_name + '.bin')),
+                (hf + 'model.safetensors', os.path.join(folder, timm_name + '.safetensors'))]
+        errors = []
+        for url, dst in urls:
+            if os.path.exists(dst):
+                file = dst
+                break
+            try:
+                print('Downloading the DINOv2 weights of {} from {}'.format(arch, url))
+                torch.hub.download_url_to_file(url, dst + '.part', progress=True)
+                os.replace(dst + '.part', dst)
+                file = dst
+                break
+            except Exception as e:                                   # try the next source
+                errors.append('{}: {}'.format(url, e))
+        if not file:
+            raise IOError('Could not download the weights of {}:\n  {}\n  Download one of these files by hand and '
+                          'pass it with --weights_file.'.format(arch, '\n  '.join(errors)))
+    if file.endswith('.safetensors'):
+        from safetensors.torch import load_file      # pip install safetensors (only needed for this source)
+        sd = load_file(file)
+    else:
+        try:
+            sd = torch.load(file, map_location='cpu', weights_only=True)
+        except TypeError:
+            sd = torch.load(file, map_location='cpu')
+    for key in ('model', 'state_dict', 'teacher'):
+        if key in sd and isinstance(sd[key], dict):
+            sd = sd[key]
+            break
+    sd = {(k[7:] if k.startswith('module.') else k): v.float() for k, v in sd.items()}
+    sd = {(k[9:] if k.startswith('backbone.') else k): v for k, v in sd.items()}
+    sd = {k: v for k, v in sd.items() if k != 'mask_token' and not k.startswith('head.')}
+    # chunked layout of some official checkpoints: blocks.<chunk>.<block>.xxx -> blocks.<block>.xxx
+    sd = {re.sub(r'^blocks\.\d+\.(\d+)\.', r'blocks.\1.', k): v for k, v in sd.items()}
+    pe = sd['pos_embed']
+    g = int(round(math.sqrt(pe.shape[1] - 1)))
+    grid = pe[:, 1:].reshape(1, g, g, -1).permute(0, 3, 1, 2)
+    grid = F.interpolate(grid, size=net.grid, mode='bicubic', align_corners=False)
+    sd['pos_embed'] = torch.cat([pe[:, :1], grid.permute(0, 2, 3, 1).reshape(1, net.grid[0] * net.grid[1], -1)], 1)
+    own = net.state_dict()
+    bad = [k for k, v in sd.items() if k not in own or tuple(own[k].shape) != tuple(v.shape)]
+    missing = [k for k in own if k not in sd and not k.startswith('head.')]
+    if bad or missing:
+        raise RuntimeError('{} does not match {}: unexpected/mis-shaped {} ..., missing {} ...'.format(
+            file, arch, bad[:5], missing[:5]))
+    net.load_state_dict(sd, strict=False)
+    print('Loaded DINOv2 weights for {} from {} ({} tensors; position embedding {}x{} -> {}x{})'.format(
+        arch, file, len(sd), g, g, net.grid[0], net.grid[1]))
+
+
+
+# ---- EVA-02 (Fang et al. 2023, arXiv:2303.11331, https://github.com/baaivision/EVA) through timm ----
+# EVA-02 Base/14: masked-image-modelling pre-training against an EVA-CLIP teacher, then supervised
+# fine-tuning on ImageNet-22k and ImageNet-1k at 448x448 (88.7 % ImageNet top-1). The network comes from
+# the timm library (https://github.com/huggingface/pytorch-image-models), the reference implementation of
+# these weights; timm is installed on demand (pinned version) by both scripts. The input height and width
+# must be multiples of 14; the position embedding and rotary embedding are built for the input grid.
+TIMM_SPECS = {
+    # name: (timm model name, patch size)
+    'eva02_base_448': ('eva02_base_patch14_448.mim_in22k_ft_in22k_in1k', 14),
+}
+TIMM_VERSION = '1.0.31'
+
+
+def ensure_timm():
+    '''Imports timm, installing the pinned version first if it is missing or a different version.'''
+    import importlib
+    try:
+        import timm
+        if timm.__version__ == TIMM_VERSION:
+            return timm
+    except ImportError:
+        pass
+    print('Installing timm=={} (needed for the EVA-02 models) ...'.format(TIMM_VERSION))
+    # this Python first; --break-system-packages for Ubuntu's "externally managed" system Python; sudo last
+    for cmd in ('"{exe}" -m pip install -q timm=={v}', '"{exe}" -m pip install -q --break-system-packages timm=={v}',
+                'sudo "{exe}" -m pip install -q timm=={v}', 'sudo "{exe}" -m pip install -q --break-system-packages timm=={v}',
+                'sudo pip install -q timm=={v}'):
+        if os.system(cmd.format(exe=sys.executable, v=TIMM_VERSION)) == 0:
+            break
+    importlib.invalidate_caches()
+    for name in [m for m in sys.modules if m == 'timm' or m.startswith('timm.')]:
+        del sys.modules[name]
+    import timm
+    return timm
+
+
+def build_timm(arch, outputs, pretrained, img_hw):
+    timm = ensure_timm()
+    kwargs = dict(pretrained=pretrained, num_classes=outputs, img_size=(int(img_hw[0]), int(img_hw[1])),
+                  drop_path_rate=DROP_PATH.get(arch, 0.0))
+    if pretrained and CNX_WEIGHTS_FILE.get(arch):
+        kwargs['pretrained_cfg_overlay'] = dict(file=CNX_WEIGHTS_FILE[arch])    # --weights_file
+    net = timm.create_model(TIMM_SPECS[arch][0], **kwargs)
+    if pretrained:
+        print('Loaded pretrained weights for {} ({}) through timm {}'.format(arch, TIMM_SPECS[arch][0], timm.__version__))
+    return net
+
+
 def build_backbone(arch, outputs, pretrained, img_hw=None):
     if arch == 'cnn':
         return CNN(outputs)
     if arch == 'vit_b_16':
         return ViT(outputs, img_hw, pretrained)
+    if arch in TIMM_SPECS:
+        return build_timm(arch, outputs, pretrained, img_hw)
+    if arch in DINO_SPECS:
+        net = DINOv2(arch, outputs, img_hw, DROP_PATH.get(arch, 0.0))
+        if pretrained:
+            load_dinov2_weights(net, arch)
+        return net
     if arch in CNX_SPECS:
         net = ConvNeXt22k(arch, outputs, DROP_PATH.get(arch, 0.0))
         if pretrained:
@@ -763,9 +992,7 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
     n_views = min(int(m.tta_views) for m in model_list) if tta else 1
     for m in model_list:
         m.eval()
-    weights = [float(m.ens_weight) for m in model_list]
-    if sum(weights) <= 0:
-        weights = [1.0] * len(model_list)
+    weights = ensemble_weights(model_list)
     source = [loader.dataset.hws.index(cache_hw_of(m)) for m in model_list]
     out = []
     with torch.no_grad():
@@ -791,6 +1018,35 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
                 p = p + (w / len(views)) * pm
             out.append((p / sum(weights)).cpu().numpy())
     return np.vstack(out)
+
+
+def ensemble_weights(model_list):
+    '''Weight of each model in the ensemble, as stored in the .pt files by the finalize step of the
+    training script (weights of one finalized ensemble add up to 1). A model saved by training but not
+    finalized yet has weight 0 and is left out, so an interrupted run can never take over the ensemble.
+    If no model has a weight (nothing finalized), all models count equally.'''
+    weights = [float(m.ens_weight) for m in model_list]
+    if sum(weights) <= 0:
+        return [1.0] * len(model_list)
+    return weights
+
+
+def ensemble_warnings(numbers, model_list):
+    '''Problems with the stored ensemble weights, as printable lines (empty list: all fine).'''
+    weights = [float(m.ens_weight) for m in model_list]
+    lines = []
+    zero = [model_file(n) for n, w in zip(numbers, weights) if w <= 0]
+    if zero and len(zero) < len(weights):
+        lines.append('{} model(s) have no ensemble weight (trained but not finalized, or weight 0) and are NOT used: {}'.format(
+            len(zero), ', '.join(zero)))
+    total = sum(w for w in weights if w > 0)
+    if total > 0 and abs(total - 1) > 0.01:
+        lines.append('the ensemble weights add up to {:.3f} instead of 1, so the model files were not finalized together '
+                     '(weights: {}). Models with a large weight dominate the prediction.'.format(
+                         total, ', '.join('{} {:.3f}'.format(model_file(n), w) for n, w in zip(numbers, weights))))
+    if lines:
+        lines.append('Fix: run  python3 train_{}.py --finalize_only  in this folder before submitting.'.format(NICKNAME))
+    return lines
 
 
 def apply_thresholds(probs, thresholds):
@@ -956,6 +1212,8 @@ def model_definition(pretrained=False):
         model_list.append(model)
 
     # members whose tuned ensemble weight is 0 do not take part in the prediction
+    for line in ensemble_warnings(numbers, model_list):
+        print('WARNING: ' + line)
     used = [m for m in model_list if float(m.ens_weight) > 0]
     model_list = used if len(used) > 0 else model_list
 

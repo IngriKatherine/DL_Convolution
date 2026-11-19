@@ -38,6 +38,19 @@
 #   * --grad_ckpt (less GPU memory), --weights_file (local checkpoint), --use_test (only if the rules allow it)
 #   python3 train_Matthew.py --arch convnextv2_tiny_22k --hw 640,960 --first 16 --epochs 10 --soft_labels 0.3 --cutmix 0.5
 #   python3 train_Matthew.py --arch convnextv2_base_22k --hw 512,768 --first 21 --epochs 9 --soft_labels 0.3 --cutmix 0.5
+#
+# Day 7 (with AI assistance, Claude, Anthropic):
+#   * bug fixes: models saved during training have ensemble weight 0 until finalized (an interrupted run can
+#     no longer take over the ensemble); Ctrl+C finalizes the models saved so far; ConvNeXt V2 GRN layer
+#     without float32 copies (it ran out of GPU memory); finalize runs the test script once (--check for both)
+#   * DINOv2 ViT-B/14 (Oquab et al. 2023, arXiv:2304.07193, https://github.com/facebookresearch/dinov2):
+#     self-supervised transformer, official weights loaded into a plain-PyTorch copy (class DINOv2)
+#   * EVA-02 Base/14 (Fang et al. 2023, arXiv:2303.11331, https://github.com/baaivision/EVA) through timm
+#     (https://github.com/huggingface/pytorch-image-models, installed on demand by both scripts): --arch eva02_base_448
+#   * augmentation: --photo P (colour cast, gamma, shading, each with probability P) and --cache_scale S
+#     (image cache S times the input size, so zoomed crops are reduced, not enlarged, and keep lesion detail)
+#   python3 train_Matthew.py --arch eva02_base_448 --first 21 --soft_labels 0.2 --cutmix 0.3 --mixup 0.2 --photo 0.3 --cache_scale 1.5
+#   python3 train_Matthew.py --arch dinov2_vitb14  --first 21 --soft_labels 0.2 --cutmix 0.3 --mixup 0.2 --photo 0.3 --cache_scale 1.5
 import random
 import math
 import re
@@ -104,6 +117,9 @@ CFG = {
     'convnext_base_22k':   dict(PRE, epochs=10, bs=8,  lr=6e-5, wd=5e-2, llrd=0.8),
     'convnextv2_tiny_22k': dict(PRE, epochs=10, bs=16, lr=1e-4, wd=5e-2, llrd=0.8),
     'convnextv2_base_22k': dict(PRE, epochs=10, bs=8,  lr=6e-5, wd=5e-2, llrd=0.8),
+    # Day 7: DINOv2 ViT-B/14 at 448x672 = 32x48 = 1536 patches (input must be a multiple of 14)
+    'dinov2_vitb14':       dict(hw=(448, 672), cache=(448, 672), epochs=10, bs=16, lr=5e-5, wd=5e-2, llrd=0.75),
+    'eva02_base_448':      dict(hw=(448, 672), cache=(448, 672), epochs=10, bs=16, lr=5e-5, wd=5e-2, llrd=0.75),
 }
 
 # ======================= SHARED WITH test_Matthew.py (keep identical) =======================
@@ -117,10 +133,13 @@ NUM_WORKERS = min(8, os.cpu_count() or 1)  # g5.xlarge has 4 vCPUs -> 4 loader p
 ARCHS = ['cnn', 'resnet18', 'resnet50', 'efficientnet_v2_s', 'convnext_tiny', 'convnext_small', 'densenet121',
          'convnext_base', 'efficientnet_v2_m', 'vit_b_16', 'swin_v2_s', 'swin_v2_b',
          # Day 6: ConvNeXt V1 / V2 with ImageNet-22k pre-training (see ConvNeXt22k below)
-         'convnext_tiny_22k', 'convnext_small_22k', 'convnext_base_22k', 'convnextv2_tiny_22k', 'convnextv2_base_22k']
+         'convnext_tiny_22k', 'convnext_small_22k', 'convnext_base_22k', 'convnextv2_tiny_22k', 'convnextv2_base_22k',
+         # Day 7: DINOv2 ViT-B/14 (see DINOv2 below) and EVA-02 Base (timm, see TIMM_SPECS)
+         'dinov2_vitb14', 'eva02_base_448']
 DROP_PATH = {'convnext_tiny': 0.1, 'convnext_small': 0.2, 'convnext_base': 0.3,    # stochastic depth
              'convnext_tiny_22k': 0.1, 'convnext_small_22k': 0.2, 'convnext_base_22k': 0.2,
-             'convnextv2_tiny_22k': 0.1, 'convnextv2_base_22k': 0.2}
+             'convnextv2_tiny_22k': 0.1, 'convnextv2_base_22k': 0.2, 'dinov2_vitb14': 0.1,
+             'eva02_base_448': 0.1}
 # (Swin-V2 keeps torchvision's own stochastic depth: 0.3 for swin_v2_s, 0.5 for swin_v2_b)
 VIT_PATCH = 16          # vit_b_16: input height and width must be multiples of 16
 
@@ -560,16 +579,22 @@ class _LayerNorm2d(nn.LayerNorm):
 
 class _GRN(nn.Module):
     '''Global Response Normalization (ConvNeXt V2): each channel is scaled by its spatial L2 norm relative
-    to the mean over channels. Input (N, H, W, C). The norm is taken in float32 (no fp16 overflow).'''
+    to the mean over channels. Input (N, H, W, C).
+    out = gamma * (x * nx) + beta + x  is computed as  x * (1 + gamma * nx) + beta  (the same formula), with
+    the norm accumulated in float32 (no fp16 overflow) but without float32 copies of x: the earlier version
+    kept about 5x the size of x per block for the backward pass under mixed precision, which made
+    convnextv2 run out of GPU memory at 640x960 and need the slower gradient checkpointing.'''
     def __init__(self, dim):
         super(_GRN, self).__init__()
         self.gamma = nn.Parameter(torch.zeros(1, 1, 1, dim))
         self.beta = nn.Parameter(torch.zeros(1, 1, 1, dim))
 
     def forward(self, x):
-        gx = torch.norm(x.float(), p=2, dim=(1, 2), keepdim=True)
-        nx = gx / (gx.mean(dim=-1, keepdim=True) + 1e-6)
-        return self.gamma * (x * nx) + self.beta + x
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            gx = torch.linalg.vector_norm(x, ord=2, dim=(1, 2), keepdim=True, dtype=torch.float32)
+            nx = gx / (gx.mean(dim=-1, keepdim=True) + 1e-6)              # (N, 1, 1, C): small
+            scale = (1 + self.gamma.float() * nx).to(x.dtype)
+            return x * scale + self.beta.to(x.dtype)
 
 
 class _CNXBlock(nn.Module):
@@ -704,11 +729,229 @@ def load_convnext22k_weights(net, arch):
     print('Loaded ImageNet-22k weights for {} from {} ({} tensors)'.format(arch, file, len(sd)))
 
 
+# ---- DINOv2 ViT-B/14 (Oquab et al. 2023, arXiv:2304.07193, https://github.com/facebookresearch/dinov2) ----
+# Self-supervised Vision Transformer pre-trained on 142M curated images (LVD-142M). Its patch features are
+# known to be strong for fine-grained detail, and as a transformer it makes different mistakes from the
+# ConvNeXt models, which is what the ensemble needs. Written in plain PyTorch with the same parameter names
+# as the official release (and timm), so the official checkpoint loads unchanged. Patch size 14: the input
+# height and width must be multiples of 14 (448x672 = 32x48 = 1536 patches). Head: class token and the mean
+# of the patch tokens (after the final LayerNorm), concatenated -> 6 outputs.
+DINO_SPECS = {
+    # name: (width, depth, heads, official checkpoint, timm / Hugging Face name)
+    'dinov2_vitb14': (768, 12, 12, 'dinov2/dinov2_vitb14/dinov2_vitb14_pretrain.pth', 'vit_base_patch14_dinov2.lvd142m'),
+}
+DINO_PATCH = 14
+
+
+class _DinoPatchEmbed(nn.Module):
+    def __init__(self, dim):
+        super(_DinoPatchEmbed, self).__init__()
+        self.proj = nn.Conv2d(3, dim, kernel_size=DINO_PATCH, stride=DINO_PATCH)
+
+    def forward(self, x):
+        return self.proj(x).flatten(2).transpose(1, 2)              # (N, patches, dim)
+
+
+class _DinoAttention(nn.Module):
+    def __init__(self, dim, heads):
+        super(_DinoAttention, self).__init__()
+        self.heads = heads
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x):
+        n, t, c = x.shape
+        q, k, v = self.qkv(x).reshape(n, t, 3, self.heads, c // self.heads).permute(2, 0, 3, 1, 4).unbind(0)
+        x = F.scaled_dot_product_attention(q, k, v)                 # flash / memory-efficient attention on the GPU
+        return self.proj(x.transpose(1, 2).reshape(n, t, c))
+
+
+class _DinoMlp(nn.Module):
+    def __init__(self, dim):
+        super(_DinoMlp, self).__init__()
+        self.fc1 = nn.Linear(dim, 4 * dim)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(4 * dim, dim)
+
+    def forward(self, x):
+        return self.fc2(self.act(self.fc1(x)))
+
+
+class _DinoLayerScale(nn.Module):
+    def __init__(self, dim):
+        super(_DinoLayerScale, self).__init__()
+        self.gamma = nn.Parameter(1e-5 * torch.ones(dim))
+
+    def forward(self, x):
+        return x * self.gamma
+
+
+class _DinoBlock(nn.Module):
+    def __init__(self, dim, heads, drop_path):
+        super(_DinoBlock, self).__init__()
+        self.norm1 = nn.LayerNorm(dim, eps=1e-6)
+        self.attn = _DinoAttention(dim, heads)
+        self.ls1 = _DinoLayerScale(dim)
+        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
+        self.mlp = _DinoMlp(dim)
+        self.ls2 = _DinoLayerScale(dim)
+        self.drop_path = StochasticDepth(drop_path, 'row') if drop_path > 0 else nn.Identity()
+
+    def forward(self, x):
+        x = x + self.drop_path(self.ls1(self.attn(self.norm1(x))))
+        return x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
+
+
+class DINOv2(nn.Module):
+    def __init__(self, arch, outputs, img_hw, drop_path=0.0):
+        super(DINOv2, self).__init__()
+        dim, depth, heads = DINO_SPECS[arch][:3]
+        self.grid = (int(img_hw[0]) // DINO_PATCH, int(img_hw[1]) // DINO_PATCH)
+        self.patch_embed = _DinoPatchEmbed(dim)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, 1 + self.grid[0] * self.grid[1], dim))
+        rates = torch.linspace(0, drop_path, depth).tolist()
+        self.blocks = nn.ModuleList([_DinoBlock(dim, heads, r) for r in rates])
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.head = nn.Linear(2 * dim, outputs)
+        self.grad_ckpt = False          # training option: recompute block activations (less GPU memory)
+
+    def forward(self, x):
+        x = self.patch_embed(x)
+        x = torch.cat([self.cls_token.expand(x.shape[0], -1, -1), x], 1) + self.pos_embed
+        for blk in self.blocks:
+            if self.grad_ckpt and self.training:
+                x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
+            else:
+                x = blk(x)
+        x = self.norm(x)
+        return self.head(torch.cat([x[:, 0], x[:, 1:].mean(1)], 1))
+
+
+def load_dinov2_weights(net, arch):
+    '''Copies the pre-trained DINOv2 checkpoint into `net` (every tensor except the new head is checked); the
+    position embedding of the 37x37 pre-training grid is resized (bicubic) to the grid of the input size.
+    Source: --weights_file, else the official release (dl.fbaipublicfiles.com), else the timm copy on the
+    Hugging Face hub. Downloads are kept in the torch hub folder.'''
+    file = CNX_WEIGHTS_FILE.get(arch)
+    if not file:
+        folder = os.path.join(torch.hub.get_dir(), 'checkpoints')
+        os.makedirs(folder, exist_ok=True)
+        official, timm_name = DINO_SPECS[arch][3], DINO_SPECS[arch][4]
+        hf = 'https://huggingface.co/timm/{}/resolve/main/'.format(timm_name)
+        urls = [('https://dl.fbaipublicfiles.com/' + official, os.path.join(folder, os.path.basename(official))),
+                (hf + 'pytorch_model.bin', os.path.join(folder, timm_name + '.bin')),
+                (hf + 'model.safetensors', os.path.join(folder, timm_name + '.safetensors'))]
+        errors = []
+        for url, dst in urls:
+            if os.path.exists(dst):
+                file = dst
+                break
+            try:
+                print('Downloading the DINOv2 weights of {} from {}'.format(arch, url))
+                torch.hub.download_url_to_file(url, dst + '.part', progress=True)
+                os.replace(dst + '.part', dst)
+                file = dst
+                break
+            except Exception as e:                                   # try the next source
+                errors.append('{}: {}'.format(url, e))
+        if not file:
+            raise IOError('Could not download the weights of {}:\n  {}\n  Download one of these files by hand and '
+                          'pass it with --weights_file.'.format(arch, '\n  '.join(errors)))
+    if file.endswith('.safetensors'):
+        from safetensors.torch import load_file      # pip install safetensors (only needed for this source)
+        sd = load_file(file)
+    else:
+        try:
+            sd = torch.load(file, map_location='cpu', weights_only=True)
+        except TypeError:
+            sd = torch.load(file, map_location='cpu')
+    for key in ('model', 'state_dict', 'teacher'):
+        if key in sd and isinstance(sd[key], dict):
+            sd = sd[key]
+            break
+    sd = {(k[7:] if k.startswith('module.') else k): v.float() for k, v in sd.items()}
+    sd = {(k[9:] if k.startswith('backbone.') else k): v for k, v in sd.items()}
+    sd = {k: v for k, v in sd.items() if k != 'mask_token' and not k.startswith('head.')}
+    # chunked layout of some official checkpoints: blocks.<chunk>.<block>.xxx -> blocks.<block>.xxx
+    sd = {re.sub(r'^blocks\.\d+\.(\d+)\.', r'blocks.\1.', k): v for k, v in sd.items()}
+    pe = sd['pos_embed']
+    g = int(round(math.sqrt(pe.shape[1] - 1)))
+    grid = pe[:, 1:].reshape(1, g, g, -1).permute(0, 3, 1, 2)
+    grid = F.interpolate(grid, size=net.grid, mode='bicubic', align_corners=False)
+    sd['pos_embed'] = torch.cat([pe[:, :1], grid.permute(0, 2, 3, 1).reshape(1, net.grid[0] * net.grid[1], -1)], 1)
+    own = net.state_dict()
+    bad = [k for k, v in sd.items() if k not in own or tuple(own[k].shape) != tuple(v.shape)]
+    missing = [k for k in own if k not in sd and not k.startswith('head.')]
+    if bad or missing:
+        raise RuntimeError('{} does not match {}: unexpected/mis-shaped {} ..., missing {} ...'.format(
+            file, arch, bad[:5], missing[:5]))
+    net.load_state_dict(sd, strict=False)
+    print('Loaded DINOv2 weights for {} from {} ({} tensors; position embedding {}x{} -> {}x{})'.format(
+        arch, file, len(sd), g, g, net.grid[0], net.grid[1]))
+
+
+
+# ---- EVA-02 (Fang et al. 2023, arXiv:2303.11331, https://github.com/baaivision/EVA) through timm ----
+# EVA-02 Base/14: masked-image-modelling pre-training against an EVA-CLIP teacher, then supervised
+# fine-tuning on ImageNet-22k and ImageNet-1k at 448x448 (88.7 % ImageNet top-1). The network comes from
+# the timm library (https://github.com/huggingface/pytorch-image-models), the reference implementation of
+# these weights; timm is installed on demand (pinned version) by both scripts. The input height and width
+# must be multiples of 14; the position embedding and rotary embedding are built for the input grid.
+TIMM_SPECS = {
+    # name: (timm model name, patch size)
+    'eva02_base_448': ('eva02_base_patch14_448.mim_in22k_ft_in22k_in1k', 14),
+}
+TIMM_VERSION = '1.0.31'
+
+
+def ensure_timm():
+    '''Imports timm, installing the pinned version first if it is missing or a different version.'''
+    import importlib
+    try:
+        import timm
+        if timm.__version__ == TIMM_VERSION:
+            return timm
+    except ImportError:
+        pass
+    print('Installing timm=={} (needed for the EVA-02 models) ...'.format(TIMM_VERSION))
+    # this Python first; --break-system-packages for Ubuntu's "externally managed" system Python; sudo last
+    for cmd in ('"{exe}" -m pip install -q timm=={v}', '"{exe}" -m pip install -q --break-system-packages timm=={v}',
+                'sudo "{exe}" -m pip install -q timm=={v}', 'sudo "{exe}" -m pip install -q --break-system-packages timm=={v}',
+                'sudo pip install -q timm=={v}'):
+        if os.system(cmd.format(exe=sys.executable, v=TIMM_VERSION)) == 0:
+            break
+    importlib.invalidate_caches()
+    for name in [m for m in sys.modules if m == 'timm' or m.startswith('timm.')]:
+        del sys.modules[name]
+    import timm
+    return timm
+
+
+def build_timm(arch, outputs, pretrained, img_hw):
+    timm = ensure_timm()
+    kwargs = dict(pretrained=pretrained, num_classes=outputs, img_size=(int(img_hw[0]), int(img_hw[1])),
+                  drop_path_rate=DROP_PATH.get(arch, 0.0))
+    if pretrained and CNX_WEIGHTS_FILE.get(arch):
+        kwargs['pretrained_cfg_overlay'] = dict(file=CNX_WEIGHTS_FILE[arch])    # --weights_file
+    net = timm.create_model(TIMM_SPECS[arch][0], **kwargs)
+    if pretrained:
+        print('Loaded pretrained weights for {} ({}) through timm {}'.format(arch, TIMM_SPECS[arch][0], timm.__version__))
+    return net
+
+
 def build_backbone(arch, outputs, pretrained, img_hw=None):
     if arch == 'cnn':
         return CNN(outputs)
     if arch == 'vit_b_16':
         return ViT(outputs, img_hw, pretrained)
+    if arch in TIMM_SPECS:
+        return build_timm(arch, outputs, pretrained, img_hw)
+    if arch in DINO_SPECS:
+        net = DINOv2(arch, outputs, img_hw, DROP_PATH.get(arch, 0.0))
+        if pretrained:
+            load_dinov2_weights(net, arch)
+        return net
     if arch in CNX_SPECS:
         net = ConvNeXt22k(arch, outputs, DROP_PATH.get(arch, 0.0))
         if pretrained:
@@ -812,9 +1055,7 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
     n_views = min(int(m.tta_views) for m in model_list) if tta else 1
     for m in model_list:
         m.eval()
-    weights = [float(m.ens_weight) for m in model_list]
-    if sum(weights) <= 0:
-        weights = [1.0] * len(model_list)
+    weights = ensemble_weights(model_list)
     source = [loader.dataset.hws.index(cache_hw_of(m)) for m in model_list]
     out = []
     with torch.no_grad():
@@ -840,6 +1081,35 @@ def predict_probs(model_list, loader, tta=TTA, desc='Predict', amp=False):
                 p = p + (w / len(views)) * pm
             out.append((p / sum(weights)).cpu().numpy())
     return np.vstack(out)
+
+
+def ensemble_weights(model_list):
+    '''Weight of each model in the ensemble, as stored in the .pt files by the finalize step of the
+    training script (weights of one finalized ensemble add up to 1). A model saved by training but not
+    finalized yet has weight 0 and is left out, so an interrupted run can never take over the ensemble.
+    If no model has a weight (nothing finalized), all models count equally.'''
+    weights = [float(m.ens_weight) for m in model_list]
+    if sum(weights) <= 0:
+        return [1.0] * len(model_list)
+    return weights
+
+
+def ensemble_warnings(numbers, model_list):
+    '''Problems with the stored ensemble weights, as printable lines (empty list: all fine).'''
+    weights = [float(m.ens_weight) for m in model_list]
+    lines = []
+    zero = [model_file(n) for n, w in zip(numbers, weights) if w <= 0]
+    if zero and len(zero) < len(weights):
+        lines.append('{} model(s) have no ensemble weight (trained but not finalized, or weight 0) and are NOT used: {}'.format(
+            len(zero), ', '.join(zero)))
+    total = sum(w for w in weights if w > 0)
+    if total > 0 and abs(total - 1) > 0.01:
+        lines.append('the ensemble weights add up to {:.3f} instead of 1, so the model files were not finalized together '
+                     '(weights: {}). Models with a large weight dominate the prediction.'.format(
+                         total, ', '.join('{} {:.3f}'.format(model_file(n), w) for n, w in zip(numbers, weights))))
+    if lines:
+        lines.append('Fix: run  python3 train_{}.py --finalize_only  in this folder before submitting.'.format(NICKNAME))
+    return lines
 
 
 def apply_thresholds(probs, thresholds):
@@ -1016,14 +1286,21 @@ class TrainAugment:
          grayscale           - a grey copy of the image (same label): more training variety;
          blur                - Gaussian blur, like an out-of-focus photo;
          noise               - Gaussian sensor noise;
-         jpeg                - re-compression at quality 40-90.'''
+         jpeg                - re-compression at quality 40-90;
+       Day 7 (--photo P: each of the three with probability P), lighting seen in misclassified photos:
+         colour cast         - white-balance shift (each RGB channel scaled by up to +-12 %);
+         gamma               - under / over exposure (gamma 0.7 - 1.4);
+         shading             - a brightness ramp across the image (backlight / shadow, down to 55 %).
+       When the cached image is larger than the network input (--cache_scale), the crop is reduced instead
+       of enlarged, after a Gaussian pre-filter against aliasing: zoomed crops keep real lesion detail.'''
     def __init__(self, out_hw, area=(0.5, 1.0), rotate=30, aspect=0.15,
                  brightness=0.25, contrast=0.25, saturation=0.25, hue=0.02,
-                 gray=0.0, blur=0.0, noise=0.0, jpeg=0.0):
+                 gray=0.0, blur=0.0, noise=0.0, jpeg=0.0, cast=0.0, gamma=0.0, shade=0.0):
         self.out_hw = out_hw
         self.area, self.rotate, self.aspect = area, rotate, aspect
         self.brightness, self.contrast, self.saturation, self.hue = brightness, contrast, saturation, hue
         self.gray, self.blur, self.noise, self.jpeg = gray, blur, noise, jpeg
+        self.cast, self.gamma, self.shade = cast, gamma, shade
 
     def __call__(self, img):
         H, W = img.shape[:2]
@@ -1039,6 +1316,9 @@ class TrainAugment:
         fx = -1.0 if random.random() < 0.5 else 1.0             # horizontal flip
         fy = -1.0 if random.random() < 0.5 else 1.0             # vertical flip
         cos, sin = math.cos(ang), math.sin(ang)
+        shrink = min(sw / w, sh / h)                            # > 1: the window is reduced to the output
+        if shrink > 1.05:                                       # anti-aliasing before the reduction
+            img = cv2.GaussianBlur(img, (0, 0), sigmaX=0.5 * math.sqrt(shrink * shrink - 1))
         a, b = cos * fx * sw / w, -sin * fy * sh / h
         c, d = sin * fx * sw / w,  cos * fy * sh / h
         M = np.array([[a, b, cx - 0.5 - a * (w - 1) / 2 - b * (h - 1) / 2],
@@ -1058,6 +1338,21 @@ class TrainAugment:
             shift = int(round(random.uniform(-self.hue, self.hue) * 180))
             hsv[..., 0] = ((hsv[..., 0].astype(np.int16) + shift) % 180).astype(np.uint8)
             img = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+        # ---- lighting (Day 7)
+        if random.random() < self.cast:
+            gains = np.exp(np.random.uniform(-0.12, 0.12, 3)).astype(np.float32)
+            img = np.clip(img.astype(np.float32) * gains, 0, 255).astype(np.uint8)
+        if random.random() < self.gamma:
+            g = math.exp(random.uniform(math.log(0.7), math.log(1.4)))
+            lut = np.clip(255.0 * (np.arange(256) / 255.0) ** g + 0.5, 0, 255).astype(np.uint8)
+            img = cv2.LUT(img, lut)
+        if random.random() < self.shade:
+            t = random.uniform(0, 2 * math.pi)
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            ramp = (xx / max(w - 1, 1) - 0.5) * math.cos(t) + (yy / max(h - 1, 1) - 0.5) * math.sin(t)
+            ramp = (ramp - ramp.min()) / max(float(ramp.max() - ramp.min()), 1e-6)       # 0 .. 1 across the image
+            low = random.uniform(0.55, 0.85)
+            img = np.clip(img.astype(np.float32) * (low + (1 - low) * ramp)[..., None], 0, 255).astype(np.uint8)
         # ---- extra augmentation
         if random.random() < self.blur:
             s = random.uniform(0.5, 1.5) * max(h, w) / 960.0
@@ -1130,6 +1425,17 @@ def read_data(ids, targets, type_data, batch_size, hws, train_hw=None, aug=None)
     return data.DataLoader(dset, **params)
 
 
+def save_checkpoint(model, number):
+    '''Saves the weights during training. ens_weight = 0: the model only joins the ensemble when the
+    finalize step gives it a weight, so the test script never mixes finalized and unfinalized models.
+    Written to a temporary file first, so stopping the run (Ctrl+C) never leaves half a model file.'''
+    state = dict(model.state_dict())
+    state['ens_weight'] = torch.zeros((), dtype=torch.float32)
+    tmp = model_file(number) + '.tmp'
+    torch.save(state, tmp)
+    os.replace(tmp, model_file(number))
+
+
 def save_model(model, number):
     # Open the file
     with open(summary_file(number), "w") as f:
@@ -1147,6 +1453,10 @@ def param_groups(model, cfg):
     elif isinstance(net, ConvNeXt22k):                                 # stem, stage 1, down, stage 2, ... stage 4
         for down, stage in zip(net.downsample_layers, net.stages):
             blocks += [list(down.parameters()), list(stage.parameters())]
+    elif hasattr(net, 'blocks') and hasattr(net, 'patch_embed'):       # DINOv2 / timm ViTs: patch embedding, then the blocks
+        first = list(net.patch_embed.parameters())
+        first += [p for p in (getattr(net, 'cls_token', None), getattr(net, 'pos_embed', None)) if isinstance(p, nn.Parameter)]
+        blocks = [first] + [list(b.parameters()) for b in net.blocks]
     elif isinstance(net, ViT):                                         # patch embedding, then the 12 encoder blocks
         v = net.vit
         blocks = [list(v.conv_proj.parameters()) + [v.class_token, v.encoder.pos_embedding]]
@@ -1156,7 +1466,8 @@ def param_groups(model, cfg):
         for i, b in enumerate(blocks):
             for p in b:
                 layer_of[id(p)] = i
-    no_decay = ('layer_scale', 'pos_embedding', 'class_token', 'relative_position', 'logit_scale', 'cpb_mlp', 'grn')
+    no_decay = ('layer_scale', 'pos_embed', 'class_token', 'cls_token', 'relative_position', 'logit_scale', 'cpb_mlp',
+                'grn', 'ls1.', 'ls2.')
     groups = {}
     for name, p in model.named_parameters():
         scale = cfg['llrd'] ** (n_layers - 1 - layer_of[id(p)]) if id(p) in layer_of else 1.0
@@ -1174,7 +1485,7 @@ def head_layer(net, arch):
         return net.classifier
     if arch == 'vit_b_16':
         return net.vit.heads.head
-    if arch.startswith('swin') or arch in CNX_SPECS:
+    if arch.startswith('swin') or arch in CNX_SPECS or arch in DINO_SPECS or arch in TIMM_SPECS:
         return net.head
     return net.classifier[-1]
 
@@ -1294,7 +1605,8 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
     # Training targets: the labels, or (with --soft_labels) labels blended with the out-of-fold
     # predictions of the earlier models. Validation always uses the original labels.
     src = as_source(tuple(cfg['cache']) + (cfg['bg'],))
-    aug = dict(area=(args.min_area, 1.0), gray=args.gray, blur=args.blur, noise=args.noise, jpeg=args.jpeg_aug)
+    aug = dict(area=(args.min_area, 1.0), gray=args.gray, blur=args.blur, noise=args.noise, jpeg=args.jpeg_aug,
+               cast=args.photo, gamma=args.photo, shade=args.photo)
     tr_ids, tr_y, tr_hard = ids[tr_idx], Y_soft[tr_idx], Y[tr_idx]
     if args.use_test:
         # --use_test: the labelled rows of the "test" split are added to every training set (never to a
@@ -1312,15 +1624,18 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
     pos_weight = torch.tensor(np.clip(pos_weight, 1, 4), dtype=torch.float32, device=device)
     pretrained = arch != 'cnn' and not args.no_pretrained
     print('Model {} | arch {}{} | fold {} | train {} val {} | {}x{}{} | batch {} | lr {} | pos_weight {} | '
-          'soft labels {} | cutmix {} mixup {} (off for the last {} epochs) | crop area {}-1 gray {} blur {} noise {} jpeg {}'.format(
+          'soft labels {} | cutmix {} mixup {} (off for the last {} epochs) | crop area {}-1 gray {} blur {} noise {} jpeg {} | '
+          'lighting {} | image cache {}x{}'.format(
         number, arch, ' (ImageNet pretrained)' if pretrained else ' (from scratch)', fold, len(tr_ids),
         0 if full else len(va_idx), cfg['hw'][0], cfg['hw'][1], ' background removed' if cfg['bg'] else '', cfg['bs'], cfg['lr'],
         np.round(pos_weight.cpu().numpy(), 2), args.soft_labels, args.cutmix, args.mixup, args.cutmix_off,
-        args.min_area, args.gray, args.blur, args.noise, args.jpeg_aug))
+        args.min_area, args.gray, args.blur, args.noise, args.jpeg_aug, args.photo, cfg['cache'][0], cfg['cache'][1]))
 
     model, optimizer, criterion, scheduler = model_definition(arch, cfg, pos_weight, pos / len(tr_hard),
                                                               len(train_ds), n_epoch, pretrained)
-    if args.grad_ckpt and isinstance(model.net, ConvNeXt22k):
+    if args.grad_ckpt and arch in TIMM_SPECS:
+        model.net.set_grad_checkpointing(True)
+    if args.grad_ckpt and isinstance(model.net, (ConvNeXt22k, DINOv2)):
         model.net.grad_ckpt = True          # recompute activations in the backward pass: about half the memory
     ema = copy.deepcopy(model).eval()
     for p in ema.parameters():
@@ -1387,7 +1702,7 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
                 print('TIMING: {:.1f} min per epoch -> about {:.0f} min per model, {:.1f} h for the {} model(s) of this run.{}'.format(
                     ep_min, ep_min * n_epoch, ep_min * n_epoch * RUN_INFO['folds_left'] / 60, RUN_INFO['folds_left'], mem))
             if SAVE_MODEL:
-                torch.save(ema.state_dict(), model_file(number))
+                save_checkpoint(ema, number)
             met_val_best = -train_loss / max(steps_train, 1)
             continue
 
@@ -1414,13 +1729,20 @@ def train_and_test(number, fold, arch, cfg, n_epoch, tr_idx, va_idx, args):
                       ep_min, ep_min * n_epoch, ep_min * n_epoch * RUN_INFO['folds_left'] / 60, RUN_INFO['folds_left'], mem))
 
         if met_val > met_val_best and SAVE_MODEL:
-            torch.save(ema.state_dict(), model_file(number))
-            np.savez('oof_{}{}.npz'.format(NICKNAME, number), idx=va_idx, probs=val_probs)
+            save_checkpoint(ema, number)
+            np.savez('oof_{}{}.tmp.npz'.format(NICKNAME, number), idx=va_idx, probs=val_probs)
+            os.replace('oof_{}{}.tmp.npz'.format(NICKNAME, number), 'oof_{}{}.npz'.format(NICKNAME, number))
             print("The model has been saved!")
             met_val_best = met_val
 
     if n_skipped:
         print('WARNING: {} batches skipped because the loss was not finite'.format(n_skipped))
+    # shut down this fold's data-loader worker processes now (they are persistent), instead of whenever the
+    # garbage collector gets to them: otherwise two folds' workers can be alive at the same time
+    for loader in (train_ds, val_ds):
+        if loader is not None and getattr(loader, '_iterator', None) is not None:
+            loader._iterator._shutdown_workers()
+    del train_ds, val_ds
     return met_val_best
 
 
@@ -1566,52 +1888,61 @@ def finalize(args):
             model_list.append(model)
     del states
 
-    # ---- test split (through the cache: the very same pixels test_Matthew.py computes)
-    torch.backends.cudnn.benchmark = False      # same convolution algorithms as the test script
-    hws = sorted(set(cache_hw_of(m) for m in model_list))
-    for hw in hws:
-        build_cache(list(xdf_data['id']), hw)
-    Y_test = np.array([[int(e) for e in s.split(",")] for s in xdf_dset_test['target_class']], dtype=np.float32)
-    test_ds = read_data(xdf_dset_test['id'].values, Y_test, 'test', 16, hws)
-    probs = predict_probs(model_list, test_ds, desc='Test')
-    pred_labels = apply_thresholds(probs, thresholds)
+    test_script = 'test_{}.py'.format(NICKNAME)
+    if not os.path.exists(test_script):
+        print('WARNING: {} is not in this folder: the results are predicted here instead'.format(test_script))
 
-    test_metrics = metrics_func(['f1_micro', 'f1_macro', 'hlm', 'acc'], [], Y_test, pred_labels)
-    xstrres = "Test split, {} model(s): BCE {:.5f}".format(len(model_list), bce_np(Y_test, probs))
-    for met, dat in test_metrics.items():
-        xstrres = xstrres + ' Test ' + met + ' {:.5f}'.format(dat)
-    print(xstrres)
+    if args.check or not os.path.exists(test_script):
+        # ---- test split predicted here (through the cache: the very same pixels test_Matthew.py computes)
+        torch.backends.cudnn.benchmark = False      # same convolution algorithms as the test script
+        hws = sorted(set(cache_hw_of(m) for m in model_list))
+        for hw in hws:
+            build_cache(list(xdf_data['id']), hw)
+        Y_test = np.array([[int(e) for e in s.split(",")] for s in xdf_dset_test['target_class']], dtype=np.float32)
+        test_ds = read_data(xdf_dset_test['id'].values, Y_test, 'test', 16, hws)
+        probs = predict_probs(model_list, test_ds, desc='Test')
+        pred_labels = apply_thresholds(probs, thresholds)
+
+        test_metrics = metrics_func(['f1_micro', 'f1_macro', 'hlm', 'acc'], [], Y_test, pred_labels)
+        xstrres = "Test split, {} model(s): BCE {:.5f}".format(len(model_list), bce_np(Y_test, probs))
+        for met, dat in test_metrics.items():
+            xstrres = xstrres + ' Test ' + met + ' {:.5f}'.format(dat)
+        print(xstrres)
+
+        xdf_dset_results = xdf_dset_test.copy()
+
+        ## The following code creates a string to be saved as 1,2,3,3,
+        ## This code will be used to validate the model
+        xfinal_pred_labels = []
+        for i in range(len(pred_labels)):
+            joined_string = ",".join(str(int(e)) for e in pred_labels[i])
+            xfinal_pred_labels.append(joined_string)
+
+        xdf_dset_results['results'] = xfinal_pred_labels
+
+        xdf_dset_results.to_excel('results_{}.xlsx'.format(NICKNAME), index = False)
+        del test_ds
     if args.use_test:
-        print('NOTE: --use_test was given, so (some) models trained on the test split: the test scores above are '
+        print('NOTE: --use_test was given, so (some) models trained on the test split: the test scores are '
               'optimistic. Judge the ensemble by its out-of-fold scores.')
-
-    xdf_dset_results = xdf_dset_test.copy()
-
-    ## The following code creates a string to be saved as 1,2,3,3,
-    ## This code will be used to validate the model
-    xfinal_pred_labels = []
-    for i in range(len(pred_labels)):
-        joined_string = ",".join(str(int(e)) for e in pred_labels[i])
-        xfinal_pred_labels.append(joined_string)
-
-    xdf_dset_results['results'] = xfinal_pred_labels
-
-    xdf_dset_results.to_excel('results_{}.xlsx'.format(NICKNAME), index = False)
-    del model_list, test_ds
+    del model_list
     gc.collect()
     if device != 'cpu':
         torch.cuda.empty_cache()
 
-    # ---- Check: the test script, run the way the grader runs it, must reproduce this file exactly
-    test_script = 'test_{}.py'.format(NICKNAME)
+    # ---- results_Matthew.xlsx from the test script, run exactly the way the grader runs it
     if os.path.exists(test_script):
+        print('\nRunning {} --split test (as the grader does) to write results_{}.xlsx ...'.format(test_script, NICKNAME))
         ret = subprocess.run([sys.executable, test_script, '--path', PATH, '--split', 'test'])
         ok = ret.returncode == 0
         if ok:
             xdf_check = pd.read_excel('results_{}.xlsx'.format(NICKNAME), dtype=str)
-            ok = list(xdf_check['id']) == list(xdf_dset_results['id'])
+            ok = list(xdf_check['id']) == list(xdf_dset_test['id'].astype(str))
         if not ok:
             print('*** CHECK FAILED: {} crashed or produced different rows. Do not submit. ***'.format(test_script))
+        elif not args.check:
+            print('DONE: results_{} written by {} itself. (Add --check to also predict here and compare the two.)'.format(
+                NICKNAME + '.xlsx', test_script))
         else:
             theirs = np.array([[int(e) for e in r.split(',')] for r in xdf_check['results']])
             n_diff, n_all = int((theirs != pred_labels).sum()), pred_labels.size
@@ -1625,8 +1956,6 @@ def finalize(args):
             else:
                 print('*** CHECK FAILED: {} differs from this script in {} of {} labels. Do not submit. ***'.format(test_script, n_diff, n_all))
                 print('    (if the Data_cache_* folders were built by an older version of this script, delete them and run again)')
-    else:
-        print('WARNING: {} is not in this folder, so the results could not be double-checked'.format(test_script))
 
     used = [n for n in numbers if arch_w[arch_of[n]] > 0]
     print('Files to upload: ' + ', '.join([test_script] + [model_file(n) for n in used]
@@ -1699,6 +2028,11 @@ if __name__ == '__main__':
     parser.add_argument("--noise", default=0.15, type=float, help="probability of Gaussian noise")
     parser.add_argument("--jpeg_aug", default=0.15, type=float, help="probability of jpeg re-compression")
     parser.add_argument("--min_area", default=0.6, type=float, help="smallest share of the image a random crop keeps")
+    parser.add_argument("--photo", default=0.0, type=float,
+                        help="probability of each lighting augmentation: colour cast, gamma, shading (0 = off, try 0.3)")
+    parser.add_argument("--cache_scale", default=1.0, type=float,
+                        help="image cache this many times larger than the network input, so zoomed crops keep real "
+                             "detail (try 1.5; validation and test images are reduced to the input size on the GPU)")
     parser.add_argument("--bg", action='store_true', help="remove the background (U^2-Net, on the GPU) before training and testing")
     parser.add_argument("--tta", default=0, type=int, choices=[0, 1, 2, 4],
                         help="flipped views per model at test time (0 = automatic: 4 up to 5 models, otherwise 2)")
@@ -1715,6 +2049,9 @@ if __name__ == '__main__':
     parser.add_argument("--no_pretrained", action='store_true', help="random initialisation (offline testing only)")
     parser.add_argument("--allow_cpu", action='store_true', help="train even when no GPU is found (very slow)")
     parser.add_argument("--finalize_only", action='store_true')
+    parser.add_argument("--check", action='store_true',
+                        help="finalize: also predict the test split here and confirm the test script gives the same labels "
+                             "(about doubles the finalize time)")
     # Day 6 options
     parser.add_argument("--full", action='store_true',
                         help="train on ALL train rows (no validation fold) for --epochs epochs; --seeds models are saved "
@@ -1772,7 +2109,15 @@ if __name__ == '__main__':
         if args.hw:
             cfg['hw'] = tuple(int(v) for v in args.hw.split(','))
             cfg['cache'] = cfg['hw']        # read images pre-shrunk to exactly the size the network sees
+        if args.cache_scale != 1.0:
+            cfg['cache'] = tuple(2 * int(round(v * args.cache_scale / 2)) for v in cfg['hw'])
         cfg['bg'] = int(args.bg)
+        if args.arch in TIMM_SPECS and (cfg['hw'][0] % TIMM_SPECS[args.arch][1] or cfg['hw'][1] % TIMM_SPECS[args.arch][1]):
+            sys.exit('STOP: {} needs a height and width that are multiples of {} (e.g. --hw 448,672)'.format(args.arch, TIMM_SPECS[args.arch][1]))
+        if args.arch in TIMM_SPECS:
+            ensure_timm()                   # install it now, before the long image-cache step
+        if args.arch in DINO_SPECS and (cfg['hw'][0] % DINO_PATCH or cfg['hw'][1] % DINO_PATCH):
+            sys.exit('STOP: {} needs a height and width that are multiples of {} (e.g. --hw 448,672)'.format(args.arch, DINO_PATCH))
         if args.arch == 'vit_b_16' and (cfg['hw'][0] % VIT_PATCH or cfg['hw'][1] % VIT_PATCH):
             sys.exit('STOP: vit_b_16 needs a height and width that are multiples of {} (e.g. --hw 448,672 or 512,768)'.format(VIT_PATCH))
         if args.cutmix + args.mixup > 1:
@@ -1850,31 +2195,42 @@ if __name__ == '__main__':
 
         scores = {}
         RUN_INFO['folds_left'] = len(list(folds))
-        for fold in folds:
-            if args.full:
-                tr_idx, va_idx = np.arange(len(Y_train)), None
-            else:
-                tr_idx, va_idx = splits[fold]
-            number = number_of[fold]
-            while True:
-                out_of_memory = False
-                try:
-                    scores[model_file(number)] = train_and_test(number, fold, args.arch, cfg, n_epoch, tr_idx, va_idx, args)
-                except RuntimeError as e:
-                    if 'out of memory' not in str(e).lower() or cfg['bs'] <= 2:
-                        raise
-                    out_of_memory = True
-                gc.collect()
-                if device != 'cpu':
-                    torch.cuda.empty_cache()
-                if not out_of_memory:
-                    break
-                if args.arch in CNX_SPECS and not args.grad_ckpt:
-                    args.grad_ckpt = True       # same batch size, recomputed activations
-                    print('\n*** GPU out of memory: restarting this fold with gradient checkpointing (--grad_ckpt) ***')
-                    continue
-                cfg['bs'] = cfg['bs'] // 2
-                print('\n*** GPU out of memory: restarting this fold with batch size {} ***'.format(cfg['bs']))
+        try:
+            for fold in folds:
+                if args.full:
+                    tr_idx, va_idx = np.arange(len(Y_train)), None
+                else:
+                    tr_idx, va_idx = splits[fold]
+                number = number_of[fold]
+                while True:
+                    out_of_memory = False
+                    try:
+                        scores[model_file(number)] = train_and_test(number, fold, args.arch, cfg, n_epoch, tr_idx, va_idx, args)
+                    except RuntimeError as e:
+                        if 'out of memory' not in str(e).lower() or cfg['bs'] <= 2:
+                            raise
+                        out_of_memory = True
+                    gc.collect()
+                    if device != 'cpu':
+                        torch.cuda.empty_cache()
+                    if not out_of_memory:
+                        break
+                    if (args.arch in CNX_SPECS or args.arch in DINO_SPECS or args.arch in TIMM_SPECS) and not args.grad_ckpt:
+                        args.grad_ckpt = True       # same batch size, recomputed activations
+                        print('\n*** GPU out of memory: restarting this fold with gradient checkpointing (--grad_ckpt) ***')
+                        continue
+                    cfg['bs'] = cfg['bs'] // 2
+                    print('\n*** GPU out of memory: restarting this fold with batch size {} ***'.format(cfg['bs']))
+        except KeyboardInterrupt:
+            # Stopping a long run (e.g. to submit before a deadline): every model file on disk holds the best
+            # epoch of its fold so far, with a matching out-of-fold file. Finalize them so that the ensemble
+            # weights are right; the test script must never be run on unfinalized models.
+            print('\n\n*** Training stopped (Ctrl+C). The models saved so far are kept and finalized now, so their '
+                  'ensemble weights are correct. Press Ctrl+C again to stop completely; then run --finalize_only '
+                  'before submitting. ***\n')
+            gc.collect()
+            if device != 'cpu':
+                torch.cuda.empty_cache()
         print('\n{} per model:'.format('Minus final train loss' if args.full else 'Best validation score'),
               {k: round(v, 5) for k, v in scores.items()})
 
