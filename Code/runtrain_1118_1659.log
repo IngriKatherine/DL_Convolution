@@ -1,0 +1,107 @@
+Device: cuda:0 (NVIDIA A10G)
+Soft labels: 0.70 * label + 0.30 * teacher. Teacher = oof of models [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] | covers 13030 of 13030 train images | teacher wrong labels@0.5 0.02481 | 3015 targets moved by more than 0.1
+Model 16 | arch convnextv2_tiny_22k (ImageNet pretrained) | fold 0 | train 10424 val 2606 | 640x960 | batch 16 | lr 0.0001 | pos_weight [1. 1. 1. 1. 1. 1.] | soft labels 0.3 | cutmix 0.5 mixup 0.0 (off for the last 2 epochs) | crop area 0.6-1 gray 0.2 blur 0.15 noise 0.15 jpeg 0.15
+Loaded ImageNet-22k weights for convnextv2_tiny_22k from /home/ubuntu/.cache/torch/hub/checkpoints/convnextv2_tiny_22k_384_ema.pt (198 tensors)
+
+*** GPU out of memory: restarting this fold with gradient checkpointing (--grad_ckpt) ***
+Model 16 | arch convnextv2_tiny_22k (ImageNet pretrained) | fold 0 | train 10424 val 2606 | 640x960 | batch 16 | lr 0.0001 | pos_weight [1. 1. 1. 1. 1. 1.] | soft labels 0.3 | cutmix 0.5 mixup 0.0 (off for the last 2 epochs) | crop area 0.6-1 gray 0.2 blur 0.15 noise 0.15 jpeg 0.15
+Loaded ImageNet-22k weights for convnextv2_tiny_22k from /home/ubuntu/.cache/torch/hub/checkpoints/convnextv2_tiny_22k_384_ema.pt (198 tensors)
+Epoch 0: Train loss 0.29700 (cutmix) - Val BCE 0.10166 Val wrong labels@0.5 0.03959 Val f1_micro@0.5 0.88865 Val score 0.88865 - 784s
+TIMING: 13.1 min per epoch -> about 131 min per fold, 10.9 h for the 5 fold(s) of this run, plus the final test predictions. Peak GPU memory 21.4 GB. (Use --epochs / --folds to change.)
+The model has been saved!
+Epoch 1: Train loss 0.19560 (cutmix) - Val BCE 0.08366 Val wrong labels@0.5 0.03556 Val f1_micro@0.5 0.89996 Val score 0.89996 - 748s
+The model has been saved!
+Epoch 2: Train loss 0.18887 (cutmix) - Val BCE 0.07830 Val wrong labels@0.5 0.03281 Val f1_micro@0.5 0.90772 Val score 0.90772 - 747s
+The model has been saved!
+Epoch 3: Train loss 0.17816 (cutmix) - Val BCE 0.07458 Val wrong labels@0.5 0.03089 Val f1_micro@0.5 0.91349 Val score 0.91349 - 748s
+The model has been saved!
+Epoch 4: Train loss 0.16996 (cutmix) - Val BCE 0.07137 Val wrong labels@0.5 0.02884 Val f1_micro@0.5 0.91936 Val score 0.91936 - 748s
+The model has been saved!
+Epoch 5: Train loss 0.15631 (cutmix) - Val BCE 0.06915 Val wrong labels@0.5 0.02801 Val f1_micro@0.5 0.92162 Val score 0.92162 - 747s
+The model has been saved!
+Epoch 6: Train loss 0.15004 (cutmix) - Val BCE 0.06807 Val wrong labels@0.5 0.02718 Val f1_micro@0.5 0.92388 Val score 0.92388 - 747s
+The model has been saved!
+Epoch 7: Train loss 0.14419 (cutmix) - Val BCE 0.06664 Val wrong labels@0.5 0.02590 Val f1_micro@0.5 0.92754 Val score 0.92754 - 747s
+The model has been saved!
+Epoch 8: Train loss 0.06935 - Val BCE 0.06562 Val wrong labels@0.5 0.02597 Val f1_micro@0.5 0.92747 Val score 0.92747 - 747s
+Epoch 9: Train loss 0.06785 - Val BCE 0.06541 Val wrong labels@0.5 0.02571 Val f1_micro@0.5 0.92829 Val score 0.92829 - 747s
+The model has been saved!
+Model 17 | arch convnextv2_tiny_22k (ImageNet pretrained) | fold 1 | train 10424 val 2606 | 640x960 | batch 16 | lr 0.0001 | pos_weight [1. 1. 1. 1. 1. 1.] | soft labels 0.3 | cutmix 0.5 mixup 0.0 (off for the last 2 epochs) | crop area 0.6-1 gray 0.2 blur 0.15 noise 0.15 jpeg 0.15
+Loaded ImageNet-22k weights for convnextv2_tiny_22k from /home/ubuntu/.cache/torch/hub/checkpoints/convnextv2_tiny_22k_384_ema.pt (198 tensors)
+Epoch 0: Train loss 0.29357 (cutmix) - Val BCE 0.09946 Val wrong labels@0.5 0.03825 Val f1_micro@0.5 0.89143 Val score 0.89143 - 748s
+The model has been saved!
+Epoch 1: Train loss 0.19965 (cutmix) - Val BCE 0.08038 Val wrong labels@0.5 0.03454 Val f1_micro@0.5 0.90354 Val score 0.90354 - 747s
+The model has been saved!
+Epoch 2: Train loss 0.18558 (cutmix) - Val BCE 0.07472 Val wrong labels@0.5 0.03179 Val f1_micro@0.5 0.91117 Val score 0.91117 - 747s
+The model has been saved!
+Epoch 3: Train loss 0.17481 (cutmix) - Val BCE 0.07207 Val wrong labels@0.5 0.03012 Val f1_micro@0.5 0.91591 Val score 0.91591 - 748s
+The model has been saved!
+Epoch 4: Train loss 0.16983 (cutmix) - Val BCE 0.06880 Val wrong labels@0.5 0.02936 Val f1_micro@0.5 0.91814 Val score 0.91814 - 747s
+The model has been saved!
+Epoch 5: Train loss 0.16771 (cutmix) - Val BCE 0.06537 Val wrong labels@0.5 0.02744 Val f1_micro@0.5 0.92365 Val score 0.92365 - 747s
+The model has been saved!
+Epoch 6: Train loss 0.16054 (cutmix) - Val BCE 0.06395 Val wrong labels@0.5 0.02705 Val f1_micro@0.5 0.92475 Val score 0.92475 - 747s
+The model has been saved!
+Epoch 7: Train loss 0.15091 (cutmix) - Val BCE 0.06328 Val wrong labels@0.5 0.02641 Val f1_micro@0.5 0.92634 Val score 0.92634 - 748s
+The model has been saved!
+Epoch 8: Train loss 0.07163 - Val BCE 0.06252 Val wrong labels@0.5 0.02635 Val f1_micro@0.5 0.92653 Val score 0.92653 - 747s
+The model has been saved!
+Epoch 9: Train loss 0.06700 - Val BCE 0.06215 Val wrong labels@0.5 0.02609 Val f1_micro@0.5 0.92717 Val score 0.92717 - 747s
+The model has been saved!
+Model 18 | arch convnextv2_tiny_22k (ImageNet pretrained) | fold 2 | train 10424 val 2606 | 640x960 | batch 16 | lr 0.0001 | pos_weight [1. 1. 1. 1. 1. 1.] | soft labels 0.3 | cutmix 0.5 mixup 0.0 (off for the last 2 epochs) | crop area 0.6-1 gray 0.2 blur 0.15 noise 0.15 jpeg 0.15
+Loaded ImageNet-22k weights for convnextv2_tiny_22k from /home/ubuntu/.cache/torch/hub/checkpoints/convnextv2_tiny_22k_384_ema.pt (198 tensors)
+Epoch 0: Train loss 0.29622 (cutmix) - Val BCE 0.10242 Val wrong labels@0.5 0.04042 Val f1_micro@0.5 0.88714 Val score 0.88714 - 748s
+The model has been saved!
+Epoch 1: Train loss 0.20713 (cutmix) - Val BCE 0.08178 Val wrong labels@0.5 0.03377 Val f1_micro@0.5 0.90490 Val score 0.90490 - 747s
+The model has been saved!
+Epoch 2: Train loss 0.18725 (cutmix) - Val BCE 0.07604 Val wrong labels@0.5 0.03211 Val f1_micro@0.5 0.90987 Val score 0.90987 - 747s
+The model has been saved!
+Epoch 3: Train loss 0.17844 (cutmix) - Val BCE 0.07133 Val wrong labels@0.5 0.03006 Val f1_micro@0.5 0.91607 Val score 0.91607 - 747s
+The model has been saved!
+Epoch 4: Train loss 0.17083 (cutmix) - Val BCE 0.06788 Val wrong labels@0.5 0.02840 Val f1_micro@0.5 0.92083 Val score 0.92083 - 747s
+The model has been saved!
+Epoch 5: Train loss 0.16675 (cutmix) - Val BCE 0.06601 Val wrong labels@0.5 0.02763 Val f1_micro@0.5 0.92324 Val score 0.92324 - 747s
+The model has been saved!
+Epoch 6: Train loss 0.15780 (cutmix) - Val BCE 0.06514 Val wrong labels@0.5 0.02718 Val f1_micro@0.5 0.92436 Val score 0.92436 - 747s
+The model has been saved!
+Epoch 7: Train loss 0.15016 (cutmix) - Val BCE 0.06429 Val wrong labels@0.5 0.02673 Val f1_micro@0.5 0.92554 Val score 0.92554 - 747s
+The model has been saved!
+Epoch 8: Train loss 0.07052 - Val BCE 0.06374 Val wrong labels@0.5 0.02641 Val f1_micro@0.5 0.92639 Val score 0.92639 - 747s
+The model has been saved!
+Epoch 9: Train loss 0.06847 - Val BCE 0.06366 Val wrong labels@0.5 0.02641 Val f1_micro@0.5 0.92632 Val score 0.92632 - 748s
+Model 19 | arch convnextv2_tiny_22k (ImageNet pretrained) | fold 3 | train 10424 val 2606 | 640x960 | batch 16 | lr 0.0001 | pos_weight [1. 1. 1. 1. 1. 1.] | soft labels 0.3 | cutmix 0.5 mixup 0.0 (off for the last 2 epochs) | crop area 0.6-1 gray 0.2 blur 0.15 noise 0.15 jpeg 0.15
+Loaded ImageNet-22k weights for convnextv2_tiny_22k from /home/ubuntu/.cache/torch/hub/checkpoints/convnextv2_tiny_22k_384_ema.pt (198 tensors)
+Epoch 0: Train loss 0.29508 (cutmix) - Val BCE 0.10182 Val wrong labels@0.5 0.04023 Val f1_micro@0.5 0.88722 Val score 0.88722 - 748s
+The model has been saved!
+Epoch 1: Train loss 0.20238 (cutmix) - Val BCE 0.08453 Val wrong labels@0.5 0.03338 Val f1_micro@0.5 0.90618 Val score 0.90618 - 748s
+The model has been saved!
+Epoch 2: Train loss 0.17859 (cutmix) - Val BCE 0.07851 Val wrong labels@0.5 0.03185 Val f1_micro@0.5 0.91085 Val score 0.91085 - 747s
+The model has been saved!
+Epoch 3: Train loss 0.17367 (cutmix) - Val BCE 0.07386 Val wrong labels@0.5 0.02987 Val f1_micro@0.5 0.91653 Val score 0.91653 - 747s
+The model has been saved!
+Epoch 4: Train loss 0.17132 (cutmix) - Val BCE 0.07087 Val wrong labels@0.5 0.02852 Val f1_micro@0.5 0.92027 Val score 0.92027 - 747s
+The model has been saved!
+Epoch 5: Train loss 0.16017 (cutmix) - Val BCE 0.06951 Val wrong labels@0.5 0.02801 Val f1_micro@0.5 0.92201 Val score 0.92201 - 747s
+The model has been saved!
+Epoch 6: Train loss 0.15955 (cutmix) - Val BCE 0.06830 Val wrong labels@0.5 0.02744 Val f1_micro@0.5 0.92349 Val score 0.92349 - 747s
+The model has been saved!
+Epoch 7: Train loss 0.14925 (cutmix) - Val BCE 0.06711 Val wrong labels@0.5 0.02756 Val f1_micro@0.5 0.92321 Val score 0.92321 - 747s
+Epoch 8: Train loss 0.06934 - Val BCE 0.06604 Val wrong labels@0.5 0.02673 Val f1_micro@0.5 0.92562 Val score 0.92562 - 747s
+The model has been saved!
+Epoch 9: Train loss 0.06598 - Val BCE 0.06581 Val wrong labels@0.5 0.02673 Val f1_micro@0.5 0.92573 Val score 0.92573 - 747s
+The model has been saved!
+Model 20 | arch convnextv2_tiny_22k (ImageNet pretrained) | fold 4 | train 10424 val 2606 | 640x960 | batch 16 | lr 0.0001 | pos_weight [1. 1. 1. 1. 1. 1.] | soft labels 0.3 | cutmix 0.5 mixup 0.0 (off for the last 2 epochs) | crop area 0.6-1 gray 0.2 blur 0.15 noise 0.15 jpeg 0.15
+Loaded ImageNet-22k weights for convnextv2_tiny_22k from /home/ubuntu/.cache/torch/hub/checkpoints/convnextv2_tiny_22k_384_ema.pt (198 tensors)
+Epoch 0: Train loss 0.28665 (cutmix) - Val BCE 0.09552 Val wrong labels@0.5 0.03729 Val f1_micro@0.5 0.89494 Val score 0.89494 - 748s
+The model has been saved!
+Epoch 1: Train loss 0.19919 (cutmix) - Val BCE 0.07966 Val wrong labels@0.5 0.03198 Val f1_micro@0.5 0.91052 Val score 0.91052 - 747s
+The model has been saved!
+Epoch 2: Train loss 0.18334 (cutmix) - Val BCE 0.07333 Val wrong labels@0.5 0.03038 Val f1_micro@0.5 0.91513 Val score 0.91513 - 747s
+The model has been saved!
+Epoch 3: Train loss 0.17830 (cutmix) - Val BCE 0.06962 Val wrong labels@0.5 0.02872 Val f1_micro@0.5 0.91986 Val score 0.91986 - 747s
+The model has been saved!
+Epoch 4: Train loss 0.16431 (cutmix) - Val BCE 0.06680 Val wrong labels@0.5 0.02744 Val f1_micro@0.5 0.92352 Val score 0.92352 - 747s
+The model has been saved!
+Epoch 5: Train loss 0.16102 (cutmix) - Val BCE 0.06462 Val wrong labels@0.5 0.02648 Val f1_micro@0.5 0.92639 Val score 0.92639 - 747s
+The model has been saved!
+Epoch 6: Train loss 0.15431 (cutmix) - Val BCE 0.06325 Val wrong labels@0.5 0.02667 Val f1_micro@0.5 0.92584 Val score 0.92584 - 747s

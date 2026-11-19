@@ -1,0 +1,9 @@
+Device: cuda:0 (NVIDIA A10G)
+Soft labels: 0.70 * label + 0.30 * teacher. Teacher = oof of models [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] | covers 13030 of 13030 train images | teacher wrong labels@0.5 0.02481 | 3015 targets moved by more than 0.1
+Model 16 | arch convnextv2_tiny_22k (ImageNet pretrained) | fold 0 | train 10424 val 2606 | 640x960 | batch 16 | lr 0.0001 | pos_weight [1. 1. 1. 1. 1. 1.] | soft labels 0.3 | cutmix 0.5 mixup 0.0 (off for the last 2 epochs) | crop area 0.6-1 gray 0.2 blur 0.15 noise 0.15 jpeg 0.15
+Downloading the ImageNet-22k weights of convnextv2_tiny_22k from https://dl.fbaipublicfiles.com/convnext/convnextv2/im22k/convnextv2_tiny_22k_384_ema.pt
+Loaded ImageNet-22k weights for convnextv2_tiny_22k from /home/ubuntu/.cache/torch/hub/checkpoints/convnextv2_tiny_22k_384_ema.pt (198 tensors)
+
+*** GPU out of memory: restarting this fold with gradient checkpointing (--grad_ckpt) ***
+Model 16 | arch convnextv2_tiny_22k (ImageNet pretrained) | fold 0 | train 10424 val 2606 | 640x960 | batch 16 | lr 0.0001 | pos_weight [1. 1. 1. 1. 1. 1.] | soft labels 0.3 | cutmix 0.5 mixup 0.0 (off for the last 2 epochs) | crop area 0.6-1 gray 0.2 blur 0.15 noise 0.15 jpeg 0.15
+Loaded ImageNet-22k weights for convnextv2_tiny_22k from /home/ubuntu/.cache/torch/hub/checkpoints/convnextv2_tiny_22k_384_ema.pt (198 tensors)
