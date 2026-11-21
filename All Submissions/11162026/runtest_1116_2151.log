@@ -1,2 +1,0 @@
-Device: cuda:0 | models: ['model_Matthew1.pt', 'model_Matthew2.pt', 'model_Matthew3.pt', 'model_Matthew4.pt', 'model_Matthew5.pt', 'model_Matthew6.pt', 'model_Matthew7.pt', 'model_Matthew8.pt', 'model_Matthew9.pt', 'model_Matthew10.pt'] (10 used) | input sizes: ['512x768', '640x960'] | flipped views per model: 2
-Split test: BCE 0.06521 Test f1_micro 0.92783 Test f1_macro 0.92070 Test hlm 0.02608 Test acc 0.90226 (2793 rows, 592s)
